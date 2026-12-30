@@ -212,6 +212,12 @@
     entity_id: input_boolean.bedroom_focus_override_active
     state: 'off'
   - condition: template
+    value_template: >-
+      {% set focus = states.automation.bedroom_focus_mode_sync %}
+      {{ trigger.entity_id != 'light.desk_light'
+         or focus is undefined or focus is none
+         or trigger.to_state.context.id != focus.context.id }}
+  - condition: template
     value_template: "{{ expand('light.bedroom_lights')\n   | selectattr('state', 'eq',\
       \ 'on') | list | count == 0 }}\n"
   description: When the user manually turns off all bedroom lights while still in
@@ -488,23 +494,25 @@
       - condition: trigger
         id: sleep_on
       sequence:
-      - action: input_boolean.turn_off
+      - if:
+        - condition: state
+          entity_id:
+          - input_boolean.bedroom_sleep_override_active
+          - input_boolean.bedroom_focus_override_active
+          state: 'off'
+        - condition: state
+          entity_id: input_boolean.bedroom_auto_on_enabled
+          state:
+          - 'on'
+          - 'off'
+        then:
+        - action: "input_boolean.turn_{{ states('input_boolean.bedroom_auto_on_enabled') }}"
+          target:
+            entity_id: input_boolean.bedroom_auto_on_restore_state
+      - action: input_boolean.turn_on
         target:
           entity_id: input_boolean.bedroom_sleep_override_active
-      - else:
-        - else:
-          - action: input_boolean.turn_off
-            target:
-              entity_id: input_boolean.bedroom_auto_on_restore_state
-          if:
-          - condition: state
-            entity_id: input_boolean.bedroom_auto_on_enabled
-            state: 'on'
-          then:
-          - action: input_boolean.turn_on
-            target:
-              entity_id: input_boolean.bedroom_auto_on_restore_state
-        if:
+      - if:
         - condition: state
           entity_id: input_boolean.focus_mode
           state: 'on'
@@ -512,29 +520,9 @@
         - action: input_boolean.turn_off
           target:
             entity_id: input_boolean.focus_mode
-        - if:
-          - condition: state
-            entity_id: input_boolean.bedroom_focus_override_active
-            state: 'off'
-          then:
-          - else:
-            - action: input_boolean.turn_off
-              target:
-                entity_id: input_boolean.bedroom_auto_on_restore_state
-            if:
-            - condition: state
-              entity_id: input_boolean.bedroom_auto_on_enabled
-              state: 'on'
-            then:
-            - action: input_boolean.turn_on
-              target:
-                entity_id: input_boolean.bedroom_auto_on_restore_state
       - action: input_boolean.turn_off
         target:
           entity_id: input_boolean.bedroom_auto_on_enabled
-      - action: input_boolean.turn_on
-        target:
-          entity_id: input_boolean.bedroom_sleep_override_active
       - repeat:
           count: 3
           sequence:
@@ -562,6 +550,9 @@
     - conditions:
       - condition: trigger
         id: sleep_off
+      - condition: state
+        entity_id: input_boolean.focus_mode
+        state: 'off'
       sequence:
       - action: input_boolean.turn_on
         target:
@@ -631,6 +622,9 @@
   - condition: state
     entity_id: input_boolean.automations_enabled
     state: 'on'
+  - condition: template
+    value_template: >-
+      {{ trigger.id != 'focus_takeover' or is_state('input_boolean.sleeping_mode', 'off') }}
   description: Fixes the issue where the lights could stay on after sleep mode ends.
   id: '1773033168449'
   mode: restart
@@ -643,6 +637,10 @@
     id: sleep_off
     to: 'off'
     trigger: state
+  - trigger: state
+    entity_id: input_boolean.focus_mode
+    to: 'on'
+    id: focus_takeover
 - actions:
   - choose:
     - conditions:
@@ -650,28 +648,30 @@
         entity_id: input_boolean.focus_mode
         state: 'on'
       sequence:
-      - action: input_boolean.turn_off
-        target:
-          entity_id: input_boolean.bedroom_focus_override_active
       - else:
-        - else:
-          - action: input_boolean.turn_off
-            target:
-              entity_id: input_boolean.bedroom_auto_on_restore_state
-          if:
+        - if:
+          - condition: state
+            entity_id:
+            - input_boolean.bedroom_sleep_override_active
+            - input_boolean.bedroom_focus_override_active
+            state: 'off'
           - condition: state
             entity_id: input_boolean.bedroom_auto_on_enabled
-            state: 'on'
+            state:
+            - 'on'
+            - 'off'
           then:
-          - action: input_boolean.turn_on
+          - action: "input_boolean.turn_{{ states('input_boolean.bedroom_auto_on_enabled') }}"
             target:
               entity_id: input_boolean.bedroom_auto_on_restore_state
-        - action: input_boolean.turn_off
-          target:
-            entity_id: input_boolean.bedroom_auto_on_enabled
         - action: input_boolean.turn_on
           target:
             entity_id: input_boolean.bedroom_focus_override_active
+        - action: input_boolean.turn_off
+          target:
+            entity_id:
+            - input_boolean.bedroom_auto_on_enabled
+            - input_boolean.bedroom_sleep_override_active
         - action: light.turn_off
           data:
             transition: 2
@@ -721,6 +721,10 @@
             - action: input_boolean.turn_on
               target:
                 entity_id: input_boolean.bedroom_auto_on_enabled
+          else:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.bedroom_sleep_override_active
         - action: input_boolean.turn_off
           target:
             entity_id: input_boolean.bedroom_focus_override_active
@@ -736,3 +740,54 @@
   triggers:
   - entity_id: input_boolean.focus_mode
     trigger: state
+- alias: 'Bedroom: Recover Interrupted Overrides'
+  id: '1775000000005'
+  mode: restart
+  triggers:
+  - trigger: state
+    entity_id:
+    - automation.state_sync_sleep_mode_lighting
+    - automation.bedroom_focus_mode_sync
+    attribute: current
+    to: 0
+  - trigger: state
+    entity_id: input_boolean.automations_enabled
+    from: 'off'
+    to: 'on'
+  - trigger: state
+    entity_id: input_boolean.bedroom_auto_on_restore_state
+    from:
+    - 'unknown'
+    - 'unavailable'
+    to:
+    - 'on'
+    - 'off'
+  conditions:
+  - condition: state
+    entity_id: input_boolean.automations_enabled
+    state: 'on'
+  - condition: state
+    entity_id:
+    - input_boolean.sleeping_mode
+    - input_boolean.focus_mode
+    state: 'off'
+  - condition: state
+    entity_id:
+    - input_boolean.bedroom_sleep_override_active
+    - input_boolean.bedroom_focus_override_active
+    match: any
+    state: 'on'
+  - condition: template
+    value_template: >-
+      {{ states('input_boolean.bedroom_auto_on_restore_state') in ['on', 'off'] and
+         state_attr('automation.state_sync_sleep_mode_lighting', 'current') == 0 and
+         state_attr('automation.bedroom_focus_mode_sync', 'current') == 0 }}
+  actions:
+  - action: "input_boolean.turn_{{ states('input_boolean.bedroom_auto_on_restore_state') }}"
+    target:
+      entity_id: input_boolean.bedroom_auto_on_enabled
+  - action: input_boolean.turn_off
+    target:
+      entity_id:
+      - input_boolean.bedroom_sleep_override_active
+      - input_boolean.bedroom_focus_override_active
