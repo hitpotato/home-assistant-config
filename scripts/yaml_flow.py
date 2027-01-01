@@ -311,7 +311,7 @@ def push_private_branch() -> None:
     print("Push the public branch and create the public pull request manually.")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the yaml_flow command line."""
     parser = argparse.ArgumentParser(description="Manage private/public YAML sync.")
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -323,19 +323,56 @@ def parse_args() -> argparse.Namespace:
         help="Push the matching private branch when a YAML PR needs parity.",
     )
 
-    return parser.parse_args()
+    sync = subcommands.add_parser("sync-private", help="Verify the actual public merge and synchronize private main (dry-run by default).")
+    sync.add_argument("--branch", required=True, help="Matching local public/private feature branch, without refs/heads/.")
+    sync.add_argument("--public-url", required=True, help="Exact reviewed public GitHub origin URL.")
+    sync.add_argument("--private-url", required=True, help="Exact reviewed private GitHub origin URL.")
+    sync.add_argument("--private-path", type=Path, required=True, help="Explicit local private clone path.")
+    sync.add_argument("--apply", action="store_true", help="Apply only the verified exact private main fast-forward.")
+    subcommands.add_parser("sync-private-action", help="Run only from the reviewed private manual workflow.")
+    return parser.parse_args(argv)
 
 
-def main() -> None:
-    """Dispatch yaml_flow subcommands."""
-    args = parse_args()
-
+def main(argv: list[str] | None = None, *, sync_flow=None) -> None:
+    args = parse_args(argv)
     if args.command == "start":
         start()
     elif args.command == "refresh":
         refresh()
     elif args.command == "push-private-branch":
         push_private_branch()
+    elif args.command == "sync-private-action":
+        from yaml_sync_github import run_workflow_sync
+        from yaml_sync_proof import ProofError
+        try:
+            plan = run_workflow_sync()
+            if plan.already_synchronized:
+                print("Verified actual public merge matches private main. No further private update required.")
+            else:
+                print("Dry-run: actual public merge and intended private update verified. No private ref changed.")
+        except ProofError as error:
+            raise SystemExit(str(error)) from None
+    elif args.command == "sync-private":
+        from yaml_sync_app import LocalSyncFlow
+        from yaml_sync_github import GitOrigin, GitSyncTransport
+        from yaml_sync_proof import ProofError, _feature_ref
+
+        try:
+            ref = _feature_ref("refs/heads/" + args.branch)
+            if sync_flow is None:
+                public = GitOrigin(REPO_ROOT, args.public_url, private=False)
+                private = GitOrigin(args.private_path, args.private_url, private=True)
+                sync_flow = LocalSyncFlow(public.repo, private.repo, GitSyncTransport(public, private))
+            plan = sync_flow.sync(ref, apply=args.apply)
+            if plan.already_synchronized:
+                print("Verified actual public merge matches private main. No further private update required.")
+            elif args.apply:
+                raise ProofError("Private update outcome not verified")
+            else:
+                print("Dry-run: actual public merge and intended private update verified. No private ref changed.")
+                print("Run the same command with --apply after reviewing the intended matching feature branch.")
+        except ProofError as error:
+            raise SystemExit(str(error)) from None
     else:
         raise SystemExit(f"Unknown command: {args.command}")
 

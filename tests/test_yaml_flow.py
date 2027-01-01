@@ -111,6 +111,7 @@ def patch_repo_paths(
     monkeypatch.setattr(yaml_flow, "PUBLIC_CONFIGURATION", public_repo / "configuration.yaml")
     monkeypatch.setattr(yaml_flow, "PUBLIC_AUTOMATIONS", public_repo / "automations.yaml")
     monkeypatch.setattr(yaml_flow, "DEFAULT_PRIVATE_REPO", private_repo)
+    monkeypatch.delenv("HA_PRIVATE_YAML_REPO", raising=False)
 
 
 def test_resolve_private_repo_path_prefers_env_override(
@@ -191,14 +192,14 @@ def test_refresh_uses_private_working_tree_state(
     seed_private_remote(
         private_remote,
         private_seed,
-        configuration_text="mode: before\nnotify_target: notify.mobile_app_longchen_iphone\n",
+        configuration_text="mode: before\nnotify_target: notify.mobile_app_synthetic_fixture\n",
         automations_text="- alias: before\n",
     )
     clone_private_remote(private_remote, private_repo)
 
     write_private_yaml(
         private_repo,
-        "mode: after\nnotify_target: notify.mobile_app_longchen_iphone\n",
+        "mode: after\nnotify_target: notify.mobile_app_synthetic_fixture\n",
         "- alias: after\n",
     )
     patch_repo_paths(monkeypatch, public_repo=public_repo, private_repo=private_repo)
@@ -211,7 +212,7 @@ def test_refresh_uses_private_working_tree_state(
 
     assert "mode: after" in configuration_text
     assert "- alias: after" in automations_text
-    assert "notify.mobile_app_longchen_iphone" not in configuration_text
+    assert "notify.mobile_app_synthetic_fixture" not in configuration_text
     assert "Private repo state: dirty" in output
     assert "Changed public YAML:" in output
     assert "- configuration.yaml" in output
@@ -239,7 +240,7 @@ def test_start_creates_private_branch_from_origin_main_without_rewriting_public_
     seed_private_remote(
         private_remote,
         private_seed,
-        configuration_text="mode: start\nnotify_target: notify.mobile_app_longchen_iphone\n",
+        configuration_text="mode: start\nnotify_target: notify.mobile_app_synthetic_fixture\n",
         automations_text="- alias: start\n",
     )
     clone_private_remote(private_remote, private_repo)
@@ -340,7 +341,7 @@ def test_push_private_branch_pushes_matching_private_branch_for_yaml_change(
     seed_private_remote(
         private_remote,
         private_seed,
-        configuration_text="mode: real-main\nnotify_target: notify.mobile_app_longchen_iphone\n",
+        configuration_text="mode: real-main\nnotify_target: notify.mobile_app_synthetic_fixture\n",
         automations_text="- alias: real-main\n",
     )
     clone_private_remote(private_remote, private_repo)
@@ -351,7 +352,7 @@ def test_push_private_branch_pushes_matching_private_branch_for_yaml_change(
 
     write_private_yaml(
         private_repo,
-        "mode: real-branch\nnotify_target: notify.mobile_app_longchen_iphone\n",
+        "mode: real-branch\nnotify_target: notify.mobile_app_synthetic_fixture\n",
         "- alias: real-branch\n",
     )
     commit_all(private_repo, "private yaml branch change")
@@ -454,3 +455,32 @@ def test_push_private_branch_refreshes_public_origin_main_before_branch_decision
 
     with pytest.raises(SystemExit, match="There is nothing to prepare for a public pull request."):
         yaml_flow.push_private_branch()
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_sync_private_cli_default_read_only_and_explicit_apply(monkeypatch,capsys,apply):
+    from types import SimpleNamespace
+    calls=[]
+    class FakeFlow:
+        def sync(self,ref,*,apply):
+            calls.append((ref,apply))
+            return SimpleNamespace(already_synchronized=apply)
+    argv=["sync-private","--branch","feature/test","--public-url","https://github.com/synthetic/public.git",
+          "--private-url","git@github.com:synthetic/private.git","--private-path","/synthetic/private"]
+    yaml_flow.main(argv+(["--apply"] if apply else []),sync_flow=FakeFlow())
+    assert calls==[("refs/heads/feature/test",apply)]
+    assert ("Dry-run" in capsys.readouterr().out) is not apply
+
+
+def test_sync_private_requires_explicit_binding():
+    with pytest.raises(SystemExit):
+        yaml_flow.parse_args(["sync-private","--branch","feature/test"])
+
+
+def test_sync_private_rejects_invalid_branch_before_flow():
+    class FakeFlow:
+        def sync(self,*args,**kwargs):
+            raise AssertionError("Invalid branch cannot reach sync")
+    with pytest.raises(SystemExit,match="feature reference"):
+        yaml_flow.main(["sync-private","--branch","main","--public-url","https://github.com/synthetic/public.git",
+                        "--private-url","git@github.com:synthetic/private.git","--private-path","/synthetic/private"],sync_flow=FakeFlow())
