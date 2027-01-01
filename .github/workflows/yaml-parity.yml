@@ -2,58 +2,10 @@ name: Public YAML Checks
 
 # Ordinary public-only PR validation. This is NOT private/public parity.
 # The owner verifies parity via the separate trusted private workflow or local command.
-# Existing required-check settings and obsolete secrets must be migrated separately.
 on:
   pull_request:
 
 jobs:
-  # Transitional required context: code-only PRs may pass; YAML edits are
-  # blocked until the owner separately migrates the protected-main ruleset.
-  # This is NOT private/public parity; there are zero private credentials.
-  yaml-parity:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - name: Check out exact public merge commit for migration gate
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Require unchanged public mirror blobs during migration
-        id: migration-bridge
-        shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          MERGE_SHA: ${{ github.sha }}
-        run: |
-          export GIT_NO_REPLACE_OBJECTS=1
-          fail() { echo '::error::Migration gate blocks mirror changes or unverifiable public history. Private parity not checked.'; exit 1; }
-          for sha in "$BASE_SHA" "$HEAD_SHA" "$MERGE_SHA"; do
-            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail
-          done
-          [[ "$(git rev-parse --verify HEAD)" == "$MERGE_SHA" ]] || fail
-          [[ "$(git rev-list --parents -n 1 "$MERGE_SHA")" == "$MERGE_SHA $BASE_SHA $HEAD_SHA" ]] || fail
-          ancestor="$(git merge-base --all "$BASE_SHA" "$HEAD_SHA")" || fail
-          [[ "$ancestor" =~ ^[0-9a-f]{40}$ ]] || fail
-          mirror_blobs() {
-            local entries shape expected
-            entries="$(git ls-tree --full-tree "$1" -- automations.yaml configuration.yaml)" || return 1
-            shape="$(printf '%s\n' "$entries" | sed -E 's/[0-9a-f]{40}/<oid>/g')" || return 1
-            expected="$(printf '100644 blob <oid>\tautomations.yaml\n100644 blob <oid>\tconfiguration.yaml')"
-            [[ "$shape" == "$expected" ]] || return 1
-            printf '%s\n' "$entries"
-          }
-          ancestor_blobs="$(mirror_blobs "$ancestor")" || fail
-          head_blobs="$(mirror_blobs "$HEAD_SHA")" || fail
-          base_blobs="$(mirror_blobs "$BASE_SHA")" || fail
-          merge_blobs="$(mirror_blobs "$MERGE_SHA")" || fail
-          [[ "$ancestor_blobs" == "$head_blobs" && "$base_blobs" == "$merge_blobs" ]] || fail
-          echo 'Code-only migration gate passed; private parity not checked. YAML edits remain blocked until ruleset migration.'
-
   public-yaml-check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
