@@ -26,6 +26,12 @@ def step(name):
 
 def test_public_ci_is_honest_read_only_and_no_private_workflow():
     source = WORKFLOW.read_text(encoding="utf-8")
+    workflow = yaml.safe_load(source)
+    assert workflow.get("on", workflow.get(True)) == {"pull_request": None}
+    assert set(workflow["jobs"]) == {"public-yaml-check"}
+    assert "migration-bridge" not in source and "Require unchanged public mirror blobs" not in source
+    assert "if" not in job() and "continue-on-error" not in job()
+    assert all("if" not in item and "continue-on-error" not in item for item in job()["steps"])
     assert not re.search(r"\$\{\{\s*secrets\b", source)
     assert "create-github-app-token" not in source and "pull_request_target" not in source
     assert "private parity" in source.lower() and "public-yaml-check:" in source
@@ -33,6 +39,7 @@ def test_public_ci_is_honest_read_only_and_no_private_workflow():
     checkout = job()["steps"][0]
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"]["persist-credentials"] is False and "repository" not in checkout["with"]
+    assert "token" not in checkout["with"] and "github.token" not in source
     assert checkout["with"]["ref"] == step("mirror-shape")["env"]["MERGE_SHA"]
     assert not (ROOT / ".github/workflows/private-sync-after-merge.yml").exists()
     assert "assert_public_safe" in step("public-safety")["run"]
@@ -102,59 +109,3 @@ def test_public_f13_scanner_fails_known_sensitive_patterns_without_raw_output(tm
                           env={**GIT_ENV,"PYTHONDONTWRITEBYTECODE":"1"},capture_output=True,text=True)
     assert (result.returncode==0) is success
     assert configuration.strip() not in result.stdout+result.stderr
-
-
-# Release migration bridge: retain the old required check name without any
-# private credential or parity claim, and block every public YAML change.
-def bridge_job():
-    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["yaml-parity"]
-
-
-def bridge_step():
-    return next(s for s in bridge_job()["steps"] if s.get("id") == "migration-bridge")
-
-
-def test_migration_bridge_retains_required_context_without_private_access():
-    bridge=bridge_job()
-    assert bridge["permissions"]=={"contents":"read"}
-    checkout=bridge["steps"][0]
-    assert checkout["with"]["persist-credentials"] is False and checkout["with"]["fetch-depth"]==0
-    assert "repository" not in checkout["with"]
-    assert set(bridge_step()["env"])=={"BASE_SHA","HEAD_SHA","MERGE_SHA"}
-    text=WORKFLOW.read_text()
-    assert "secrets." not in text and "create-github-app-token" not in text
-    assert "private parity not checked" in bridge_step()["run"].lower()
-
-
-@pytest.mark.parametrize("scenario,success",[("code_only",True),("base_only",True),("head_yaml",False),
-    ("merge_only",False),("head_reverted_in_merge",False),("delete",False),("rename",False),
-    ("symlink",False),("executable",False),("wrong_parent_order",False),("single_parent",False),
-    ("invalid_head",False),("missing_head",False),("wrong_checkout",False)])
-def test_migration_bridge_blocks_yaml_changes_and_unverifiable_history(scope_repository,scenario,success):
-    repo=scope_repository
-    root=commit_tree(repo,MIRRORS,label="common ancestor")
-    base_files={**MIRRORS,"base.txt":"base only"}
-    if scenario=="base_only":base_files["configuration.yaml"]="device_id: masked_device_bbbbbbbbbbbbbbbb\n"
-    base=commit_tree(repo,base_files,(root,),label="base")
-    head_files={**MIRRORS,"head.txt":"unrelated feature"};modes={}
-    if scenario in ("head_yaml","head_reverted_in_merge"):head_files["automations.yaml"]="- alias: synthetic\n"
-    elif scenario in ("delete","rename"):
-        data=head_files.pop("configuration.yaml")
-        if scenario=="rename":head_files["other.yaml"]=data
-    elif scenario=="symlink":modes["configuration.yaml"]="120000"
-    elif scenario=="executable":modes["configuration.yaml"]="100755"
-    head=commit_tree(repo,head_files,(root,),modes,label="head")
-    merge_files={**base_files,**head_files}
-    if scenario=="base_only":merge_files["configuration.yaml"]=base_files["configuration.yaml"]
-    elif scenario=="merge_only":merge_files["automations.yaml"]="- alias: synthetic\n"
-    elif scenario=="head_reverted_in_merge":merge_files["automations.yaml"]=MIRRORS["automations.yaml"]
-    elif scenario in ("delete","rename"):merge_files.pop("configuration.yaml")
-    parents=(base,head)
-    if scenario=="wrong_parent_order":parents=(head,base)
-    elif scenario=="single_parent":parents=(base,)
-    merge=commit_tree(repo,merge_files,parents,modes,label="public test merge")
-    git(repo,"update-ref","HEAD",base if scenario=="wrong_checkout" else merge)
-    env={**GIT_ENV,"BASE_SHA":base,"HEAD_SHA":{"invalid_head":"invalid","missing_head":"f"*40}.get(scenario,head),"MERGE_SHA":merge}
-    result=subprocess.run(["/bin/bash","-euo","pipefail","-c",bridge_step()["run"]],cwd=repo,env=env,capture_output=True,text=True)
-    assert (result.returncode==0) is success
-    assert ("Code-only migration gate passed" in result.stdout) is success
