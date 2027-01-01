@@ -113,9 +113,11 @@ class GitOrigin:
         self.identity = github_identity(url)
         if type(private) is not bool or not isinstance(repo, Path) or not repo.is_absolute():
             raise ProofError("Explicit repository path and role required")
+        # GitHub installation tokens are opaque: legacy and stateless formats
+        # use this ASCII alphabet; the generous cap only bounds header size.
         if (type(workflow) is not bool or (not workflow and workflow_token is not None)
             or (workflow and not url.startswith("https://"))
-            or (workflow and private and (type(workflow_token) is not str or not re.fullmatch(r"[A-Za-z0-9_]{8,512}", workflow_token)))
+            or (workflow and private and (type(workflow_token) is not str or not re.fullmatch(r"[A-Za-z0-9_.-]{8,4096}", workflow_token)))
             or (not private and workflow_token is not None)):
             raise ProofError("Invalid ephemeral private workflow authentication")
         self.repo, self.url, self.private = repo, url, private
