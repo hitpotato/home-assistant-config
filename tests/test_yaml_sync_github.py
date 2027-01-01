@@ -309,6 +309,104 @@ def test_workflow_fetches_exact_missing_private_object_only(case,tmp_path):
     assert len(calls)==1 and calls[0][-1]==case.pri_head and "--no-write-fetch-head" in calls[0]
 
 
+
+def checkout_with_inactive_worktree_config(case, tmp_path):
+    # Reproduce pinned actions/checkout v4.2.2 on a normal full checkout.
+    checkout = tmp_path.resolve() / "checkout"
+    checkout.mkdir()
+    git(checkout, "init")
+    copytree(case.private_remote / "objects", checkout / ".git" / "objects", dirs_exist_ok=True)
+    git(checkout, "checkout", "--detach", case.pri_base)
+    git(checkout, "sparse-checkout", "disable")
+    git(checkout, "config", "--local", "--unset-all", "extensions.worktreeConfig")
+    case.private = checkout
+    assert git(checkout, "rev-parse", "--is-shallow-repository") == "false"
+    worktree_config = checkout / ".git" / "config.worktree"
+    assert worktree_config.is_file()
+    return worktree_config
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_workflow_accepts_checkout_generated_inactive_worktree_config(case, tmp_path, apply):
+    metadata = checkout_with_inactive_worktree_config(case, tmp_path)
+    before = metadata.read_bytes()
+    result = run_workflow_sync(environment=workflow_environment(case, apply=apply), runner=workflow_runner(case))
+    assert result.already_synchronized is apply
+    assert metadata.read_bytes() == before
+    assert git(case.private_remote, "rev-parse", MAIN) == (case.pri_head if apply else case.pri_base)
+    assert len(case.irun.pushes) == int(apply) and not case.prun.pushes
+
+
+@pytest.mark.parametrize("extension", ["true", "false"])
+def test_workflow_rejects_worktree_extension_even_if_false(case, tmp_path, extension):
+    checkout_with_inactive_worktree_config(case, tmp_path)
+    env = workflow_environment(case, apply=True)
+    git(case.private, "config", "--local", "extensions.worktreeConfig", extension)
+    with pytest.raises(ProofError):
+        run_workflow_sync(environment=env, runner=workflow_runner(case))
+    assert not any("ls-remote" in args or "fetch" in args or "push" in args for args,_ in case.irun.calls)
+    assert not case.prun.calls
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory", "group-writable", "world-writable"])
+def test_workflow_rejects_unsafe_worktree_config_metadata(case, tmp_path, kind):
+    metadata = checkout_with_inactive_worktree_config(case, tmp_path)
+    if kind == "symlink":
+        metadata.unlink(); target = tmp_path / "synthetic-metadata"; target.write_text(""); metadata.symlink_to(target)
+    elif kind == "directory":
+        metadata.unlink(); metadata.mkdir()
+    else:
+        metadata.chmod(0o664 if kind == "group-writable" else 0o666)
+    with pytest.raises(ProofError, match="Unsafe local Git repository metadata"):
+        run_workflow_sync(environment=workflow_environment(case, apply=True), runner=workflow_runner(case))
+    assert not case.irun.calls and not case.prun.calls
+
+
+@pytest.mark.parametrize("role", ["local-private", "workflow-public"])
+def test_inactive_worktree_config_not_allowed_in_other_modes(case, tmp_path, role):
+    checkout_with_inactive_worktree_config(case, tmp_path)
+    origin = GitOrigin(case.private, ACTION_PRIVATE_URL, private=role == "local-private",
+                       workflow=role == "workflow-public", runner=case.irun, environment=case.env)
+    with pytest.raises(ProofError, match="Use a complete reviewed Git clone"):
+        origin.verify()
+    assert not case.irun.calls
+
+
+@pytest.mark.parametrize("name", ["commondir", "shallow", "info/grafts", "objects/info/alternates", "objects/info/http-alternates"])
+def test_workflow_still_rejects_all_other_forbidden_layout_metadata(case, tmp_path, name):
+    metadata = checkout_with_inactive_worktree_config(case, tmp_path)
+    env = workflow_environment(case, apply=True)
+    (metadata.parent / name).touch()
+    with pytest.raises(ProofError, match="Use a complete reviewed Git clone"):
+        run_workflow_sync(environment=env, runner=workflow_runner(case))
+    assert not case.irun.calls and not case.prun.calls
+
+
+@pytest.mark.parametrize("conditional", [False, True])
+def test_workflow_rejects_include_directives_before_effective_config_reads(case, tmp_path, conditional):
+    metadata = checkout_with_inactive_worktree_config(case, tmp_path)
+    env = workflow_environment(case, apply=True)
+    sentinel = tmp_path / "synthetic-include"
+    sentinel.write_text("[user]\n\tname = Synthetic\n")
+    key = "includeif.gitdir:" + str(metadata.parent) + ".path" if conditional else "include.path"
+    git(case.private, "config", "--local", key, str(sentinel))
+    with pytest.raises(ProofError, match="Unexpected Git"):
+        run_workflow_sync(environment=env, runner=workflow_runner(case))
+    assert len(case.irun.calls) == 1 and not case.prun.calls
+    args, _ = case.irun.calls[0]
+    assert "--file" in args and str(metadata.parent / "config") in args
+    assert "--no-includes" in args and "--name-only" in args
+
+
+def test_workflow_inactive_worktree_config_requires_nonbare_checkout(case, tmp_path):
+    checkout_with_inactive_worktree_config(case, tmp_path)
+    env = workflow_environment(case, apply=True)
+    git(case.private, "config", "--local", "core.bare", "true")
+    with pytest.raises(ProofError, match="Use a complete reviewed Git clone"):
+        run_workflow_sync(environment=env, runner=workflow_runner(case))
+    assert not any("ls-remote" in args or "fetch" in args or "push" in args for args,_ in case.irun.calls)
+    assert not case.prun.calls
+
 def test_workflow_ordinary_credential_helper_not_executed(case):
     env=workflow_environment(case,apply=True)
     git(case.private,"config","credential.helper","synthetic")
