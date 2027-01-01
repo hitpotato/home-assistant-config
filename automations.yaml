@@ -613,7 +613,6 @@
           entity_id: input_boolean.bedroom_vacancy_pending
 - actions:
   - variables:
-      night_owner: "{{ states[this.entity_id].context.id }}"
       control_epoch: >-
         {{ [states.input_boolean.automations_enabled.last_changed,
             states.input_boolean.sleeping_mode.last_changed,
@@ -622,43 +621,68 @@
       sequence:
       - action: light.turn_on
         data:
-          brightness_pct: 10
+          brightness_pct: 3
           color_temp_kelvin: 2200
-          transition: 2
+          transition: 3
         target:
           entity_id: light.window_light
+      # A successful command is not a synchronous Matter state report.
+      # Allow the whole three-second fade, then at most two seconds for feedback.
+      - variables:
+          night_cycle_started: "{{ as_timestamp(now()) }}"
+      - delay: '00:00:03'
+      - wait_template: >-
+          {{ not (is_state('input_boolean.automations_enabled', 'on') and
+             is_state('input_boolean.sleeping_mode', 'on') and
+             is_state('input_boolean.focus_mode', 'off') and
+             is_state('input_boolean.bedroom_night_light_manual_hold', 'off') and
+             control_epoch == ([states.input_boolean.automations_enabled.last_changed,
+                                states.input_boolean.sleeping_mode.last_changed,
+                                states.input_boolean.focus_mode.last_changed] | map('string') | list)) or
+             (is_state('light.window_light', 'on') and
+              ((state_attr('light.window_light', 'brightness') | float(-999)) - 8) | abs <= 2 and
+              ((state_attr('light.window_light', 'color_temp_kelvin') | float(-999)) - 2200) | abs <= 50 and
+              state_attr('light.window_light', 'color_mode') in [none, 'color_temp']) }}
+        timeout: '00:00:02'
+        continue_on_timeout: true
       - condition: template
         value_template: >-
           {{ is_state('input_boolean.automations_enabled', 'on') and
              is_state('input_boolean.sleeping_mode', 'on') and
              is_state('input_boolean.focus_mode', 'off') and
+             is_state('input_boolean.bedroom_night_light_manual_hold', 'off') and
              control_epoch == ([states.input_boolean.automations_enabled.last_changed,
                                 states.input_boolean.sleeping_mode.last_changed,
                                 states.input_boolean.focus_mode.last_changed] | map('string') | list) }}
-      # The light must actually report this run as owner, not merely be lit.
+      # Only adopt the expected healthy state of the light we just switched on.
+      # Matter may report an unrelated HA context; unrelated attributes can change.
       - if:
         - condition: template
           value_template: >-
             {{ not (is_state('light.window_light', 'on') and
-               states.light.window_light.context.id == night_owner) }}
+               ((state_attr('light.window_light', 'brightness') | float(-999)) - 8) | abs <= 2 and
+               ((state_attr('light.window_light', 'color_temp_kelvin') | float(-999)) - 2200) | abs <= 50 and
+               state_attr('light.window_light', 'color_mode') in [none, 'color_temp']) }}
         then:
         - action: input_boolean.turn_on
           target:
             entity_id: input_boolean.bedroom_night_light_manual_hold
-        - stop: Night-light ownership cannot be proved
-      - variables:
-          night_settings: "{{ dict(states.light.window_light.attributes) }}"
+        - stop: Night-light target state cannot be confirmed
       # The off edge may have happened while the turn_on service was in flight.
-      # Require the same two-second debounce even when that edge was missed.
+      # Require the same two-second debounce, including time already spent fading.
       - variables:
           motion_off_epoch: >-
             {{ states.binary_sensor.myggspray_wrlss_mtn_sensor_occupancy.last_changed | string
                if is_state('binary_sensor.myggspray_wrlss_mtn_sensor_occupancy', 'off') else '' }}
+          motion_off_remaining: >-
+            {{ [0, 2 - (as_timestamp(now()) - as_timestamp(motion_off_epoch, as_timestamp(now())))] | max
+               if motion_off_epoch != '' else 0 }}
       - if:
         - condition: template
-          value_template: "{{ motion_off_epoch != '' }}"
+          value_template: "{{ motion_off_epoch != '' and motion_off_remaining | float(0) > 0 }}"
         then:
-        - delay: '00:00:02'
+        - delay:
+            seconds: "{{ motion_off_remaining }}"
       - if:
         - condition: template
           value_template: >-
@@ -667,7 +691,8 @@
                motion_off_epoch == states.binary_sensor.myggspray_wrlss_mtn_sensor_occupancy.last_changed | string) }}
         then:
         - continue_on_timeout: true
-          timeout: 00:00:50
+          # Preserve the original 50-second cycle budget after the settle wait.
+          timeout: "{{ [1, 50 - (as_timestamp(now()) - (night_cycle_started | float(0)))] | max }}"
           wait_for_trigger:
           - entity_id: binary_sensor.myggspray_wrlss_mtn_sensor_occupancy
             for:
@@ -687,8 +712,14 @@
             from: 'off'
           - trigger: template
             value_template: >-
-              {{ not is_state('light.window_light', 'on') or
-                 states.light.window_light.context.id != night_owner }}
+              {{ not (is_state('light.window_light', 'on') and
+                 ((state_attr('light.window_light', 'brightness') | float(-999)) - 8) | abs <= 2 and
+                 ((state_attr('light.window_light', 'color_temp_kelvin') | float(-999)) - 2200) | abs <= 50 and
+                 state_attr('light.window_light', 'color_mode') in [none, 'color_temp']) }}
+      # Give the service-event observer a short bounded chance to record a
+      # simultaneously arriving manual intent before the final shutdown checks.
+      - delay:
+          milliseconds: 150
       # A later owner (including the user or a new mode) may now control the light.
       # Never let an obsolete night-light run issue a shutdown after control changed.
       - condition: template
@@ -704,8 +735,9 @@
         - condition: template
           value_template: >-
             {{ not (is_state('light.window_light', 'on') and
-               states.light.window_light.context.id == night_owner and
-               dict(states.light.window_light.attributes) == night_settings) }}
+               ((state_attr('light.window_light', 'brightness') | float(-999)) - 8) | abs <= 2 and
+               ((state_attr('light.window_light', 'color_temp_kelvin') | float(-999)) - 2200) | abs <= 50 and
+               state_attr('light.window_light', 'color_mode') in [none, 'color_temp']) }}
         then:
         - action: input_boolean.turn_on
           target:
@@ -713,10 +745,36 @@
         - stop: A later or unknown owner controls the window light
       - action: light.turn_off
         data:
-          transition: 2
+          transition: 3
         target:
           entity_id: light.window_light
       - delay: 00:00:04
+      - wait_template: >-
+          {{ is_state('light.window_light', 'off') or
+             is_state('input_boolean.bedroom_night_light_manual_hold', 'on') or
+             not is_state('input_boolean.automations_enabled', 'on') or
+             not is_state('input_boolean.sleeping_mode', 'on') or
+             not is_state('input_boolean.focus_mode', 'off') }}
+        timeout: '00:00:01'
+        continue_on_timeout: true
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and
+             is_state('input_boolean.sleeping_mode', 'on') and
+             is_state('input_boolean.focus_mode', 'off') and
+             is_state('input_boolean.bedroom_night_light_manual_hold', 'off') and
+             control_epoch == ([states.input_boolean.automations_enabled.last_changed,
+                                states.input_boolean.sleeping_mode.last_changed,
+                                states.input_boolean.focus_mode.last_changed] | map('string') | list) }}
+      # Do not retry if the expected shutdown never completed.
+      - if:
+        - condition: template
+          value_template: "{{ not is_state('light.window_light', 'off') }}"
+        then:
+        - action: input_boolean.turn_on
+          target:
+            entity_id: input_boolean.bedroom_night_light_manual_hold
+        - stop: Night-light shutdown state cannot be confirmed
       while:
       - condition: template
         value_template: >-
@@ -790,16 +848,52 @@
       {% elif not is_state('input_boolean.sleeping_mode', 'on') %}
         {{ false }}
       {% elif trigger.id == 'light_changed' and trigger.to_state is not none %}
-        {{ (trigger.to_state.context.user_id is not none and trigger.to_state.context.parent_id is none) or
-           (state_attr('automation.bedroom_late_night_dim_light_mode', 'current') | int(0) > 0 and
-            (trigger.to_state.state not in ['on', 'off'] or
-             trigger.to_state.context.id != states.automation.bedroom_late_night_dim_light_mode.context.id)) }}
+        {% set own = states.automation.bedroom_late_night_dim_light_mode.context.id %}
+        {% set active = state_attr('automation.bedroom_late_night_dim_light_mode', 'current') | int(0) > 0 %}
+        {{ (trigger.to_state.context.user_id is not none and trigger.to_state.context.parent_id is none and
+            (not active or trigger.to_state.context.id != own)) or
+           (active and trigger.to_state.state not in ['on', 'off']) }}
       {% elif trigger.id == 'light_service' %}
-        {% set ids = trigger.event.data.service_data.get('entity_id') or [] %}
-        {% set ids = [ids] if ids is string else ids %}
-        {{ trigger.event.context.user_id is not none and trigger.event.context.parent_id is none and
-           trigger.event.data.service in ['turn_on', 'turn_off', 'toggle'] and
-           ('light.window_light' in ids or 'light.bedroom_lights' in ids) }}
+        {% set own = states.automation.bedroom_late_night_dim_light_mode.context.id %}
+        {% set active = state_attr('automation.bedroom_late_night_dim_light_mode', 'current') | int(0) > 0 %}
+        {% set direct = trigger.event.context.user_id is not none and trigger.event.context.parent_id is none %}
+        {% if trigger.event.data.service not in ['turn_on', 'turn_off', 'toggle'] or
+              (active and trigger.event.context.id == own) or (not active and not direct) %}
+          {{ false }}
+        {% else %}
+          {% set data = trigger.event.data.service_data %}
+          {% set ids = data.get('entity_id') or [] %}
+          {% set ids = [ids] if ids is string else ids %}
+          {% set devices = data.get('device_id') or [] %}
+          {% set devices = [devices] if devices is string else devices %}
+          {% set areas = data.get('area_id') or [] %}
+          {% set areas = [areas] if areas is string else areas %}
+          {% set floors = data.get('floor_id') or [] %}
+          {% set floors = [floors] if floors is string else floors %}
+          {% set tags = data.get('label_id') or [] %}
+          {% set tags = [tags] if tags is string else tags %}
+          {% set expanded = expand(ids) | map(attribute='entity_id') | list %}
+          {% set hit = namespace(value=('all' in ids or 'light.window_light' in ids or
+                                       'light.bedroom_lights' in ids or 'light.window_light' in expanded or
+                                       'light.bedroom_lights' in expanded)) %}
+          {% for entity in ['light.window_light', 'light.bedroom_lights'] %}
+            {% set dev = device_id(entity) %}
+            {% set area = area_id(entity) %}
+            {% set floor = floor_id(entity) %}
+            {% set entity_tags = labels(entity) | list %}
+            {% if dev %}
+              {% set entity_tags = entity_tags + (labels(dev) | list) %}
+            {% endif %}
+            {% if area %}
+              {% set entity_tags = entity_tags + (labels(area) | list) %}
+            {% endif %}
+            {% if (dev and dev in devices) or (area and area in areas) or (floor and floor in floors) or
+                  (entity_tags | select('in', tags) | list | count > 0) %}
+              {% set hit.value = true %}
+            {% endif %}
+          {% endfor %}
+          {{ hit.value }}
+        {% endif %}
       {% else %}
         {{ false }}
       {% endif %}
