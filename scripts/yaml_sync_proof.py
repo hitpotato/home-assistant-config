@@ -311,3 +311,106 @@ def plan_sync(public_repo: Path, private_repo: Path, state: SyncState) -> SyncPl
     _parity(public_repo, public_base, private_repo, private_main)
     _parity(public_repo, main, private_repo, target)
     return SyncPlan(main.commit, private_main.commit, target.commit, False)
+
+
+# Discovery is bounded from an owner-pinned, verified baseline. Reanchor
+# explicitly after administrative private-main changes or long histories.
+MAX_DISCOVERY_COMMITS = 256
+MAX_DISCOVERY_PROMOTIONS = 32
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Promotion:
+    merge: str
+    head: str
+
+
+def public_promotions(repo: Path, anchor: str, tip: str) -> tuple[Promotion, ...]:
+    """Return actual mirror-changing first-parent merges since the exact anchor."""
+    anchor, tip = _sha(anchor), _sha(tip)
+    try:
+        chain = [_sha(row) for row in _git(repo, "rev-list", "--first-parent",
+                 f"--max-count={MAX_DISCOVERY_COMMITS + 1}", tip, "--").decode("ascii").splitlines()]
+    except UnicodeError:
+        raise ProofError("Invalid discovery history") from None
+    if not chain or chain[0] != tip or anchor not in chain:
+        raise ProofError("Discovery anchor is not within bounded public first-parent history")
+    parent = snapshot_pair(repo, anchor)
+    promotions = []
+    for revision in reversed(chain[:chain.index(anchor)]):
+        current = snapshot_pair(repo, revision)
+        try:
+            lineage = _git(repo, "rev-list", "--parents", "-n", "1", revision, "--").decode("ascii").split()
+        except UnicodeError:
+            raise ProofError("Invalid discovery merge topology") from None
+        if len(lineage) not in (2, 3) or lineage[:2] != [revision, parent.commit]:
+            raise ProofError("Unsupported discovery merge topology")
+        if current.blobs != parent.blobs:
+            if len(lineage) != 3:
+                raise ProofError("Mirror promotions require a two-parent public merge")
+            head = snapshot_pair(repo, _sha(lineage[2]))
+            _ancestor(repo, parent.commit, head.commit)
+            if current.blobs != head.blobs or any(p.head == head.commit for p in promotions):
+                raise ProofError("Actual public mirror promotion does not match exact feature")
+            promotions.append(Promotion(current.commit, head.commit))
+            if len(promotions) > MAX_DISCOVERY_PROMOTIONS:
+                raise ProofError("Discovery promotion history exceeds limit; reanchor explicitly")
+        parent = current
+    return tuple(promotions)
+
+
+def select_discovered_promotion(public_repo: Path, private_repo: Path, *, anchor_public: str,
+                                anchor_private: str, public_tip: str, private_main: str,
+                                promotions: tuple[Promotion, ...], bindings: dict[str, str]) -> Promotion | None:
+    """Prove anchor and processed history; allow exactly one outstanding promotion."""
+    _separate(public_repo, private_repo)
+    anchor_public, anchor_private = _sha(anchor_public), _sha(anchor_private)
+    public_tip, private_main = _sha(public_tip), _sha(private_main)
+    if set(bindings) != {p.head for p in promotions} or len(bindings) != len(promotions):
+        raise ProofError("Required private promotion binding is missing or ambiguous")
+    targets = [_sha(bindings[p.head]) for p in promotions]
+    if len(set([anchor_private, *targets])) != len(targets) + 1:
+        raise ProofError("Ambiguous private promotion binding")
+    if private_main == anchor_private:
+        processed = 0
+    elif private_main in targets:
+        processed = targets.index(private_main) + 1
+    else:
+        raise ProofError("Private main does not match the verified anchor or promotion binding")
+    if len(promotions) - processed > 1:
+        raise ProofError("Multiple outstanding mirror promotions; reconcile explicitly")
+    _parity(public_repo, snapshot_pair(public_repo, anchor_public),
+            private_repo, snapshot_pair(private_repo, anchor_private))
+    prior = anchor_private
+    for promotion, target in zip(promotions[:processed], targets[:processed], strict=True):
+        checked = plan_sync(public_repo, private_repo, SyncState(promotion.merge, promotion.head, prior, target, target))
+        if checked.already_synchronized or checked.target_private_commit != target:
+            raise ProofError("Processed promotion history is not an exact verified update")
+        prior = target
+    if prior != private_main:
+        raise ProofError("Private main does not match the verified history")
+    if processed == len(promotions):
+        _parity(public_repo, snapshot_pair(public_repo, public_tip),
+                private_repo, snapshot_pair(private_repo, private_main))
+        return None
+    return promotions[processed]
+
+
+def verify_prepared_binding(public_repo: Path, private_repo: Path, *, public_base: str,
+                            public_head: str, private_base: str, private_head: str) -> bool:
+    """Verify exact clean owner-prepared heads before publishing a private binding."""
+    _separate(public_repo, private_repo)
+    a, b = snapshot_pair(public_repo, public_base), snapshot_pair(public_repo, public_head)
+    c, d = snapshot_pair(private_repo, private_base), snapshot_pair(private_repo, private_head)
+    _ancestor(public_repo, a.commit, b.commit)
+    _ancestor(private_repo, c.commit, d.commit)
+    _parity(public_repo, a, private_repo, c)
+    _parity(public_repo, b, private_repo, d)
+    if a.blobs == b.blobs:
+        if c.commit != d.commit:
+            raise ProofError("Unchanged public mirrors cannot authorize a private binding")
+        return False
+    if c.commit == d.commit:
+        raise ProofError("Changed public mirrors require a private promotion")
+    _private_path_scope(private_repo, c.commit, d.commit)
+    return True

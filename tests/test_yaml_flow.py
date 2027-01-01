@@ -484,3 +484,141 @@ def test_sync_private_rejects_invalid_branch_before_flow():
     with pytest.raises(SystemExit,match="feature reference"):
         yaml_flow.main(["sync-private","--branch","main","--public-url","https://github.com/synthetic/public.git",
                         "--private-url","git@github.com:synthetic/private.git","--private-path","/synthetic/private"],sync_flow=FakeFlow())
+
+
+# Owner binding tests use local synthetic remotes; only exact reviewed alias
+# strings are translated in the fake runner, never any actual GitHub request.
+OWNER_PUBLIC = "https://github.com/synthetic/public.git"
+OWNER_PRIVATE = "https://github.com/synthetic/private.git"
+OWNER_PUBLIC_ALIAS = "git@synthetic-alias:synthetic/public.git"
+OWNER_PRIVATE_ALIAS = "git@synthetic-alias:synthetic/private.git"
+
+
+@pytest.fixture
+def owner_pair(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    public=tmp_path.resolve()/"public"; private=tmp_path.resolve()/"private"
+    public_remote=tmp_path.resolve()/"public.git"; private_remote=tmp_path.resolve()/"private.git"
+    init_bare_remote(public_remote); init_bare_remote(private_remote)
+    seed_public_repo_with_origin(public,public_remote,configuration_text="mode: before\n",automations_text="- alias: before\n")
+    seed_private_remote(private_remote,tmp_path/"seed",configuration_text="mode: before\n",automations_text="- alias: before\n")
+    clone_private_remote(private_remote,private)
+    branch="feature/owner-binding"
+    git(public,"switch","-c",branch)
+    git(private,"switch","-c",branch,"origin/main")
+    for repo in (public,private):
+        write_public_yaml(repo,"mode: after\n","- alias: after\n"); commit_all(repo,"synthetic mirror change")
+    patch_repo_paths(monkeypatch,public_repo=public,private_repo=private)
+    real=yaml_flow.run_git
+    case=SimpleNamespace(public=public,private=private,public_remote=public_remote,private_remote=private_remote,
+        branch=branch,public_head=git(public,"rev-parse","HEAD"),private_head=git(private,"rev-parse","HEAD"),calls=[],wrong_origin=None,risky_names="",after_branch=None)
+    def run(repo,url,*args,allowed=(0,)):
+        case.calls.append((repo,args))
+        alias,remote=(OWNER_PUBLIC_ALIAS,public_remote) if repo==public else (OWNER_PRIVATE_ALIAS,private_remote)
+        assert url==alias
+        if "--name-only" in args: return case.risky_names if repo==private else ""
+        if args[:2]==("config","--local") and args[-1]=="remote.origin.url": return alias
+        if args[:2]==("remote","get-url"):
+            return case.wrong_origin if repo==private and case.wrong_origin is not None else alias
+        if alias in args:
+            result=real(repo,*(str(remote) if arg==alias else arg for arg in args))
+            if "push" in args and repo==private and args[-1].endswith(":refs/heads/"+branch) and case.after_branch:
+                case.after_branch()
+            return result
+        return real(repo,*args)
+    monkeypatch.setattr(yaml_flow,"owner_git",run)
+    return case
+
+
+def bound_prepare():
+    return yaml_flow.push_private_branch(bind_for_auto_sync=True,public_url=OWNER_PUBLIC,private_url=OWNER_PRIVATE,
+                                         public_origin=OWNER_PUBLIC_ALIAS,private_origin=OWNER_PRIVATE_ALIAS)
+
+
+def test_explicit_owner_binding_exact_private_only_and_idempotent(owner_pair,capsys):
+    case=owner_pair
+    bound_prepare()
+    tag="refs/tags/ha-sync/"+case.public_head
+    assert git(case.private_remote,"rev-parse",tag)==case.private_head
+    assert git(case.private_remote,"rev-parse","refs/heads/"+case.branch)==case.private_head
+    assert git(case.public_remote,"for-each-ref","--format=%(refname)","refs/tags")==""
+    pushes=[(repo,args) for repo,args in case.calls if "push" in args]
+    assert len(pushes)==2 and all(repo==case.private and OWNER_PRIVATE_ALIAS in args for repo,args in pushes)
+    assert pushes[-1][1][-1]==case.private_head+":"+tag
+    assert all(not any(a.startswith("--force") for a in args) for _,args in pushes)
+    assert case.private_head not in capsys.readouterr().out
+    bound_prepare()
+    assert len([(repo,args) for repo,args in case.calls if "push" in args])==2
+
+
+def test_owner_binding_conflict_never_overwrites(owner_pair):
+    case=owner_pair; tag="refs/tags/ha-sync/"+case.public_head
+    old=git(case.private_remote,"rev-parse","refs/heads/main")
+    git(case.private_remote,"update-ref",tag,old)
+    with pytest.raises(SystemExit,match="never overwrite"): bound_prepare()
+    assert git(case.private_remote,"rev-parse",tag)==old
+    assert not any("push" in args for _,args in case.calls)
+
+
+def test_owner_binding_refuses_effective_origin_mismatch_before_network(owner_pair):
+    case=owner_pair; case.wrong_origin=OWNER_PUBLIC_ALIAS
+    with pytest.raises(SystemExit,match="origin differs"): bound_prepare()
+    assert not any("fetch" in args or "ls-remote" in args or "push" in args for _,args in case.calls)
+
+
+@pytest.mark.parametrize("name",["core.sshcommand","url.https://evil.invalid/.insteadof","http.extraheader","include.path","includeif.gitdir:synthetic.path"])
+def test_owner_binding_rejects_risky_config_before_network(owner_pair,name):
+    owner_pair.risky_names=name
+    with pytest.raises(SystemExit,match="Unexpected owner Git"): bound_prepare()
+    assert not any(any(op in args for op in ("fetch","ls-remote","push")) for _,args in owner_pair.calls)
+
+
+def test_owner_git_strips_hostile_ambient_environment_without_running_git(monkeypatch,tmp_path):
+    from types import SimpleNamespace
+    for key in ("GIT_CONFIG_COUNT","GIT_CONFIG_KEY_0","GIT_CONFIG_VALUE_0","GIT_TRACE","GIT_DIR","GIT_WORK_TREE","GIT_SSH_COMMAND","GIT_ASKPASS","HTTP_PROXY","GITHUB_TOKEN","OPENAI_API_KEY"):
+        monkeypatch.setenv(key,"synthetic hostile")
+    monkeypatch.setenv("SSH_AUTH_SOCK","/synthetic/agent")
+    monkeypatch.setenv("PATH","/synthetic/hostile-path")
+    seen=[]
+    def fake(argv,**kwargs):
+        seen.append((argv,kwargs)); return SimpleNamespace(returncode=0,stdout="ok\n")
+    monkeypatch.setattr(yaml_flow.subprocess,"run",fake)
+    for command in ("fetch","push"):
+        assert yaml_flow.owner_git(tmp_path,OWNER_PRIVATE_ALIAS,command)=="ok"
+    for argv,kw in seen:
+        assert argv[0]=="/usr/bin/git" and kw["env"]["PATH"]=="/usr/bin:/bin"
+        env=kw["env"]
+        assert "HostName=github.com" in env["GIT_SSH_COMMAND"] and "StrictHostKeyChecking=yes" in env["GIT_SSH_COMMAND"]
+        assert env["SSH_AUTH_SOCK"]=="/synthetic/agent" and env["GIT_ALLOW_PROTOCOL"]=="ssh"
+        assert "synthetic hostile" not in env.values()
+        assert all(k not in env for k in ("GIT_CONFIG_COUNT","GIT_CONFIG_KEY_0","GIT_CONFIG_VALUE_0","GIT_TRACE","GIT_DIR","GIT_WORK_TREE","GIT_ASKPASS","HTTP_PROXY","GITHUB_TOKEN","OPENAI_API_KEY"))
+
+
+@pytest.mark.parametrize("actual",["git@synthetic-alias:synthetic/public.git","https://evil.invalid/synthetic/private.git","https://token@github.com/synthetic/private.git","unknown/path.git"])
+def test_owner_binding_refuses_invalid_explicit_alias(actual):
+    from yaml_sync_proof import ProofError
+    with pytest.raises(ProofError): yaml_flow.reviewed_owner_origin(OWNER_PRIVATE,actual)
+
+
+def test_owner_binding_head_changes_before_tag_never_publishes(owner_pair):
+    case=owner_pair
+    def race():
+        (case.public/"README.md").write_text("new synthetic commit"); commit_all(case.public,"new public head")
+    case.after_branch=race
+    with pytest.raises(SystemExit,match="preparation changed"): bound_prepare()
+    assert git(case.private_remote,"for-each-ref","--format=%(refname)","refs/tags")==""
+    assert len([(repo,args) for repo,args in case.calls if "push" in args])==1
+
+
+def test_owner_binding_requires_distinct_explicit_identities(owner_pair):
+    with pytest.raises(SystemExit,match="distinct reviewed"):
+        yaml_flow.push_private_branch(bind_for_auto_sync=True,public_url=OWNER_PRIVATE,private_url=OWNER_PRIVATE)
+    assert not any("fetch" in args or "push" in args for _,args in owner_pair.calls)
+
+
+def test_owner_no_input_action_cli(monkeypatch,capsys):
+    from types import SimpleNamespace
+    monkeypatch.setattr("yaml_sync_github.run_discovered_workflow_sync",lambda:SimpleNamespace(already_synchronized=True))
+    yaml_flow.main(["discover-private-action"])
+    assert "no outstanding private update" in capsys.readouterr().out
+    with pytest.raises(SystemExit): yaml_flow.parse_args(["discover-private-action","--apply"])

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -258,9 +259,159 @@ def refresh() -> None:
     print_public_yaml_result()
 
 
-def push_private_branch() -> None:
+
+_OWNER_TRANSPORT = ("-c", "http.sslVerify=true", "-c", "http.followRedirects=false", "-c", "http.proxy=")
+
+
+def reviewed_owner_origin(canonical: str, exact_origin: str | None = None) -> str:
+    """Use an explicit canonical identity and optional owner-reviewed SSH alias."""
+    from yaml_sync_github import github_identity
+    from yaml_sync_proof import ProofError
+    identity = github_identity(canonical)
+    if exact_origin is None:
+        return canonical
+    try:
+        actual = github_identity(exact_origin)
+    except ProofError:
+        # Alias is explicitly supplied by the owner, never inferred or read
+        # from SSH configuration. Only its exact same-repo slug is accepted.
+        match = re.fullmatch(r"(?:git@)?[A-Za-z0-9][A-Za-z0-9_-]{0,99}:([A-Za-z0-9][A-Za-z0-9_.-]{0,99})/([A-Za-z0-9][A-Za-z0-9_.-]{0,99})\.git", exact_origin)
+        if not match:
+            raise ProofError("Explicit reviewed owner origin does not match canonical repository") from None
+        actual = tuple(part.casefold() for part in match.groups())
+    if actual != identity:
+        raise ProofError("Explicit reviewed owner origin does not match canonical repository")
+    return exact_origin
+
+
+def owner_git(repo: Path, url: str, *args: str, allowed: tuple[int, ...] = (0,)) -> str:
+    """Fixed Git executable and approved ordinary auth; no ambient Git injection."""
+    from yaml_sync_github import _environment
+    from yaml_sync_proof import ProofError
+    env = _environment(url, os.environ)
+    env["PATH"] = "/usr/bin:/bin"
+    try:
+        result = subprocess.run(("/usr/bin/git", "-C", str(repo), "-c", "core.fsmonitor=false", *args),
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=90)
+        if result.returncode not in allowed:
+            raise ProofError("Owner Git operation could not be verified; reconcile before retrying")
+        return result.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        raise ProofError("Owner Git operation could not be verified; reconcile before retrying") from None
+
+
+def verify_owner_origin(repo: Path, expected: str) -> None:
+    from yaml_sync_proof import ProofError
+    from yaml_sync_github import _RISKY_CONFIG, _SAFE_CONFIG
+    # Name-only, no includes: do not traverse external config targets. Reject
+    # transport rewrites/headers/proxies/commands while keeping ordinary auth.
+    risky = _RISKY_CONFIG[:-1] + r"|include\.|includeif\.|core\.hookspath$)"
+    names = owner_git(repo, expected, "config", "--no-includes", "--name-only", "--get-regexp", risky, allowed=(0, 1))
+    if set(names.splitlines()) - _SAFE_CONFIG:
+        raise ProofError("Unexpected owner Git transport or include configuration")
+    raw = owner_git(repo, expected, "config", "--local", "--no-includes", "--get-all", "remote.origin.url").splitlines()
+    fetch = owner_git(repo, expected, "remote", "get-url", "--all", "origin").splitlines()
+    push = owner_git(repo, expected, "remote", "get-url", "--push", "--all", "origin").splitlines()
+    if any(values != [expected] for values in (raw, fetch, push)):
+        raise ProofError("Configured owner origin differs from exact reviewed fetch/push destination")
+
+
+def owner_remote_ref(repo: Path, url: str, ref: str) -> str | None:
+    from yaml_sync_proof import ProofError, _sha
+    try:
+        rows = owner_git(repo, url, *_OWNER_TRANSPORT, "ls-remote", "--refs", url, ref).splitlines()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise ProofError("Ambiguous reviewed owner reference")
+        sha, found = rows[0].split("\t")
+        if found != ref:
+            raise ProofError("Unexpected reviewed owner reference")
+        return _sha(sha)
+    except (ValueError, subprocess.CalledProcessError):
+        raise ProofError("Cannot verify reviewed owner reference") from None
+
+
+def publish_owner_binding(private_repo: Path, public_url: str, private_url: str) -> bool:
+    """Owner-only explicit prepare: verify both heads, then create one private binding."""
+    from yaml_sync_proof import ProofError, _sha, _feature_ref, verify_prepared_binding
+    main = "refs/heads/main"
+    try:
+        repos = ((REPO_ROOT, public_url), (private_repo, private_url))
+        for repo, url in repos:
+            verify_owner_origin(repo, url)
+            if Path(owner_git(repo,url,"rev-parse","--show-toplevel")).resolve() != repo.resolve():
+                raise ProofError("Explicit reviewed owner clone path required")
+        public_branch = owner_git(REPO_ROOT,public_url,"branch","--show-current")
+        feature = _feature_ref("refs/heads/" + public_branch)
+        for repo, url in repos:
+            if (owner_git(repo,url,"branch","--show-current") != public_branch
+                or owner_git(repo,url,"status","--short","--untracked-files=no")):
+                raise ProofError("Owner preparation requires matching clean feature branches")
+        for repo, url in repos:
+            owner_git(repo, url, *_OWNER_TRANSPORT, "fetch", "--no-tags", "--no-recurse-submodules", url,
+                      main + ":refs/remotes/origin/main")
+        public_base = _sha(owner_git(REPO_ROOT, public_url, "rev-parse", "refs/remotes/origin/main"))
+        private_base = _sha(owner_git(private_repo, private_url, "rev-parse", "refs/remotes/origin/main"))
+        public_head = _sha(owner_git(REPO_ROOT, public_url, "rev-parse", "HEAD"))
+        private_head = _sha(owner_git(private_repo, private_url, "rev-parse", "HEAD"))
+        if public_base == public_head:
+            raise ProofError("Public branch has no reviewed commits ahead of origin main")
+        if not verify_prepared_binding(REPO_ROOT, private_repo, public_base=public_base, public_head=public_head,
+                                       private_base=private_base, private_head=private_head):
+            return False
+        binding = "refs/tags/ha-sync/" + public_head
+        def revalidate():
+            for repo, url, base, head in ((REPO_ROOT,public_url,public_base,public_head),
+                                         (private_repo,private_url,private_base,private_head)):
+                verify_owner_origin(repo,url)
+                if (owner_remote_ref(repo,url,main) != base or owner_git(repo,url,"rev-parse","HEAD") != head
+                    or owner_git(repo,url,"branch","--show-current") != public_branch
+                    or owner_git(repo,url,"status","--short","--untracked-files=no")):
+                    raise ProofError("Reviewed owner preparation changed; verify again")
+        revalidate()
+        found = owner_remote_ref(private_repo,private_url,binding)
+        if found is not None and found != private_head:
+            raise ProofError("Existing private promotion binding differs; never overwrite it")
+        if found is None:
+            # Preserve the owner private feature branch for manual fallback.
+            # Publish exact commit refspecs, no force or automatic tag following.
+            owner_git(private_repo,private_url,*_OWNER_TRANSPORT,"push","--no-follow-tags","--recurse-submodules=no",private_url,private_head+":"+feature)
+            revalidate()
+            found = owner_remote_ref(private_repo,private_url,binding)
+            if found is not None and found != private_head:
+                raise ProofError("Existing private promotion binding differs; never overwrite it")
+            if found is None:
+                owner_git(private_repo,private_url,*_OWNER_TRANSPORT,"push","--no-follow-tags","--recurse-submodules=no",private_url,private_head+":"+binding)
+        revalidate()
+        if owner_remote_ref(private_repo,private_url,binding) != private_head:
+            raise ProofError("Private binding publication could not be verified; reconcile before retrying")
+        return True
+    except subprocess.CalledProcessError:
+        raise ProofError("Owner preparation or private binding outcome could not be verified; reconcile before retrying") from None
+
+
+def push_private_branch(*, bind_for_auto_sync: bool = False, public_url: str | None = None,
+                        private_url: str | None = None, public_origin: str | None = None,
+                        private_origin: str | None = None) -> None:
     """Push the matching private branch when a YAML PR needs parity."""
     private_repo = resolve_private_repo_path()
+    if bind_for_auto_sync:
+        from yaml_sync_github import github_identity
+        from yaml_sync_proof import ProofError
+        try:
+            if not public_url or not private_url or github_identity(public_url) == github_identity(private_url):
+                raise ProofError("Explicit distinct reviewed public/private canonical origins required")
+            public_destination = reviewed_owner_origin(public_url, public_origin)
+            private_destination = reviewed_owner_origin(private_url, private_origin)
+            prepared = publish_owner_binding(private_repo.resolve(), public_destination, private_destination)
+            print("Verified private promotion binding is ready for automatic sync." if prepared else "No private promotion is needed for this code-only branch.")
+            print("Push the exact public branch and create the public pull request manually. Use a merge commit for YAML changes.")
+            return
+        except ProofError as error:
+            raise SystemExit(str(error)) from None
+    if any(value is not None for value in (public_url,private_url,public_origin,private_origin)):
+        raise SystemExit("Explicit origin options require --bind-for-auto-sync.")
     ensure_repo_exists(private_repo)
     public_branch = current_public_branch()
 
@@ -305,6 +456,7 @@ def push_private_branch() -> None:
         push_branch(private_repo, "private", private_branch)
         print("Private branch pushed.")
         print("The matching private branch is ready for YAML parity.")
+        print("Legacy branch only: no automatic binding created. For automatic sync use --bind-for-auto-sync with reviewed origins.")
     else:
         print(f"Private branch {private_branch} has no commits ahead of origin/{MAIN_BRANCH}.")
         print("No private sync is needed for this branch.")
@@ -318,10 +470,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     subcommands.add_parser("start", help="Create or switch the matching private branch.")
     subcommands.add_parser("refresh", help="Refresh tracked public YAML from private real YAML.")
-    subcommands.add_parser(
-        "push-private-branch",
-        help="Push the matching private branch when a YAML PR needs parity.",
-    )
+    prepare = subcommands.add_parser("push-private-branch", help="Prepare matching private YAML for a public PR.")
+    prepare.add_argument("--bind-for-auto-sync", action="store_true", help="Verify and publish an exact private promotion binding.")
+    prepare.add_argument("--public-url", help="Reviewed canonical public GitHub repository URL.")
+    prepare.add_argument("--private-url", help="Reviewed canonical private GitHub repository URL.")
+    prepare.add_argument("--public-origin", help="Optional exact owner-reviewed public SSH alias origin.")
+    prepare.add_argument("--private-origin", help="Optional exact owner-reviewed private SSH alias origin.")
 
     sync = subcommands.add_parser("sync-private", help="Verify the actual public merge and synchronize private main (dry-run by default).")
     sync.add_argument("--branch", required=True, help="Matching local public/private feature branch, without refs/heads/.")
@@ -330,6 +484,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     sync.add_argument("--private-path", type=Path, required=True, help="Explicit local private clone path.")
     sync.add_argument("--apply", action="store_true", help="Apply only the verified exact private main fast-forward.")
     subcommands.add_parser("sync-private-action", help="Run only from the reviewed private manual workflow.")
+    subcommands.add_parser("discover-private-action", help="Run zero-input reviewed private discovery workflow.")
     return parser.parse_args(argv)
 
 
@@ -340,7 +495,17 @@ def main(argv: list[str] | None = None, *, sync_flow=None) -> None:
     elif args.command == "refresh":
         refresh()
     elif args.command == "push-private-branch":
-        push_private_branch()
+        push_private_branch(bind_for_auto_sync=args.bind_for_auto_sync, public_url=args.public_url,
+                            private_url=args.private_url, public_origin=args.public_origin, private_origin=args.private_origin)
+    elif args.command == "discover-private-action":
+        from yaml_sync_github import run_discovered_workflow_sync
+        from yaml_sync_proof import ProofError
+        try:
+            if not run_discovered_workflow_sync().already_synchronized:
+                raise ProofError("Private discovery result not verified")
+            print("Verified public mirrors match private main; no outstanding private update.")
+        except ProofError as error:
+            raise SystemExit(str(error)) from None
     elif args.command == "sync-private-action":
         from yaml_sync_github import run_workflow_sync
         from yaml_sync_proof import ProofError

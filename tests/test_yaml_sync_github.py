@@ -449,3 +449,98 @@ def test_workflow_dispatch_private_main_pinned_across_object_fetch(case):
     with pytest.raises(ProofError,match="Private main changed after dispatch"):
         run_workflow_sync(environment=env,runner=workflow_runner(case))
     assert git(case.private_remote,"rev-parse",MAIN)==intermediate and not case.irun.pushes
+
+
+from yaml_sync_github import run_discovered_workflow_sync
+
+
+def discovery_environment(case, *, event="schedule", bound=True):
+    env = workflow_environment(case, apply=True)
+    for key in ("HA_SYNC_BRANCH","HA_SYNC_PUBLIC_HEAD","HA_SYNC_PUBLIC_MERGE","HA_SYNC_PRIVATE_HEAD","HA_SYNC_APPLY"):
+        env.pop(key)
+    env.update(GITHUB_EVENT_NAME=event, HA_SYNC_ANCHOR_PUBLIC_SHA=case.pub_base,
+               HA_SYNC_ANCHOR_PRIVATE_SHA=case.pri_base, HA_SYNC_PRIVATE_TOKEN=STATELESS_WORKFLOW_TOKEN)
+    if bound:
+        git(case.private_remote, "update-ref", "refs/tags/ha-sync/"+case.pub_head,case.pri_head)
+    return env
+
+
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
+def test_zero_input_discovery_exact_tag_not_mutable_branch_and_idempotent(case,event):
+    env=discovery_environment(case,event=event)
+    git(case.private_remote,"update-ref",FEATURE_REF,case.pri_base,case.pri_head)
+    plan=run_discovered_workflow_sync(environment=env,runner=workflow_runner(case))
+    assert plan.already_synchronized and git(case.private_remote,"rev-parse",MAIN)==case.pri_head
+    assert len(case.irun.pushes)==1 and not case.prun.pushes
+    assert all(FEATURE_REF not in args for args,_ in case.irun.calls)
+    assert git(case.private_remote,"rev-parse","refs/tags/ha-sync/"+case.pub_head)==case.pri_head
+    env["GITHUB_SHA"]=case.pri_head; git(case.private,"update-ref","HEAD",case.pri_head)
+    assert run_discovered_workflow_sync(environment=env,runner=workflow_runner(case)).already_synchronized
+    assert len(case.irun.pushes)==1
+    encoded=base64.b64encode(("x-access-token:"+STATELESS_WORKFLOW_TOKEN).encode()).decode()
+    assert all(encoded not in str(kwargs["env"]) and STATELESS_WORKFLOW_TOKEN not in str(args) for args,kwargs in case.prun.calls)
+    assert all(encoded not in str(args) and STATELESS_WORKFLOW_TOKEN not in str(args) for args,_ in case.irun.calls)
+
+
+def test_zero_input_discovery_allows_trailing_unchanged_public_main(case):
+    docs=commit(case.public_remote,{**PUBLIC_HEAD,"README.md":"synthetic docs"},(case.merged,),label="docs squash")
+    git(case.public_remote,"update-ref",MAIN,docs,case.merged)
+    env=discovery_environment(case)
+    plan=run_discovered_workflow_sync(environment=env,runner=workflow_runner(case))
+    assert plan.public_merge==case.merged and plan.already_synchronized and len(case.irun.pushes)==1
+
+
+def test_zero_input_discovery_code_only_never_writes(case):
+    docs=commit(case.public_remote,{**PUBLIC_BASE,"README.md":"synthetic docs"},(case.pub_base,),label="docs squash")
+    git(case.public_remote,"update-ref",MAIN,docs,case.merged)
+    env=discovery_environment(case,bound=False)
+    assert run_discovered_workflow_sync(environment=env,runner=workflow_runner(case)).already_synchronized
+    assert not case.irun.pushes and not case.prun.pushes
+
+
+@pytest.mark.parametrize("kind", ["missing","annotated","wrong_anchor","wrong_private_main","multiple","bad_event"])
+def test_zero_input_discovery_invalid_binding_or_state_never_writes(case,kind):
+    env=discovery_environment(case,bound=kind not in ("missing","annotated"))
+    if kind=="annotated": git(case.private_remote,"tag","-a","ha-sync/"+case.pub_head,case.pri_head,"-m","synthetic annotated tag")
+    elif kind=="wrong_anchor": env["HA_SYNC_ANCHOR_PUBLIC_SHA"]=case.pub_head
+    elif kind=="wrong_private_main":
+        other=commit(case.private_remote,PRIVATE_BASE,(case.pri_base,),label="admin change")
+        git(case.private_remote,"update-ref",MAIN,other,case.pri_base)
+    elif kind=="multiple":
+        head=commit(case.public_remote,PUBLIC_BASE,(case.merged,),label="public revert head")
+        merge=commit(case.public_remote,PUBLIC_BASE,(case.merged,head),label="second promotion")
+        private=commit(case.private_remote,PRIVATE_BASE,(case.pri_head,),label="private revert")
+        git(case.public_remote,"update-ref",MAIN,merge,case.merged)
+        git(case.private_remote,"update-ref","refs/tags/ha-sync/"+head,private)
+    elif kind=="bad_event": env["GITHUB_EVENT_NAME"]="pull_request"
+    with pytest.raises(ProofError): run_discovered_workflow_sync(environment=env,runner=workflow_runner(case))
+    assert not case.irun.pushes and not case.prun.pushes
+
+
+@pytest.mark.parametrize("kind", ["tip","binding","private_main"])
+def test_zero_input_discovery_rechecks_refs_before_apply(case,kind):
+    env=discovery_environment(case)
+    base_runner=workflow_runner(case)
+    seen=0
+    def run(argv,**kwargs):
+        nonlocal seen
+        if argv[2]==str(case.private) and "ls-remote" in argv and any("refs/tags/ha-sync/" in a for a in argv):
+            seen+=1
+            if seen==2:
+                if kind=="tip":
+                    tip=commit(case.public_remote,{**PUBLIC_HEAD,"README.md":"race"},(case.merged,),label="new public tip")
+                    git(case.public_remote,"update-ref",MAIN,tip,case.merged)
+                elif kind=="binding": git(case.private_remote,"update-ref","refs/tags/ha-sync/"+case.pub_head,case.pri_base,case.pri_head)
+                else: git(case.private_remote,"update-ref",MAIN,case.pri_head,case.pri_base)
+        return base_runner(argv,**kwargs)
+    with pytest.raises(ProofError): run_discovered_workflow_sync(environment=env,runner=run)
+    assert not case.irun.pushes and not case.prun.pushes
+
+
+def test_zero_input_discovery_postwrite_binding_mutation_is_unknown(case):
+    env=discovery_environment(case)
+    def race(): git(case.private_remote,"update-ref","refs/tags/ha-sync/"+case.pub_head,case.pri_base,case.pri_head)
+    case.irun.before_push=race
+    with pytest.raises(ProofError,match="outcome unverified"):
+        run_discovered_workflow_sync(environment=env,runner=workflow_runner(case))
+    assert len(case.irun.pushes)==1

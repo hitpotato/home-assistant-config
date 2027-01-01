@@ -2,35 +2,18 @@
 # Owner-reviewed, nonsecret private repo variables:
 #   HA_PUBLIC_REPOSITORY: OWNER/PUBLIC_REPO
 #   HA_SYNC_VERIFIER_SHA: full reviewed verifier commit on public main
-# No App/PAT or public-repo secret. After each public PR merge, dispatch on
-# private main. Keep the intended feature refs/objects reachable until verified.
+#   HA_SYNC_ANCHOR_PUBLIC_SHA / HA_SYNC_ANCHOR_PRIVATE_SHA: exact verified baseline pair
+# The private anchor must include this workflow installation commit. Reanchor
+# explicitly after administrative private-main changes or bounded history limits.
+# Owner prepare publishes a private exact binding tag before a YAML merge.
+# Scheduled jobs remain disabled unless HA_SYNC_SCHEDULE_ENABLED is explicitly set to true.
+# No App/PAT, public-repo secret, manual inputs, or mutable feature branch trust.
 name: Verify and Sync Private YAML
 
 on:
   workflow_dispatch:
-    inputs:
-      branch:
-        description: Matching feature branch (without refs/heads/)
-        required: true
-        type: string
-      public_head_sha:
-        description: Reviewed public feature commit (40 hex characters)
-        required: true
-        type: string
-      public_merge_sha:
-        description: Actual merged public main commit (40 hex characters)
-        required: true
-        type: string
-      private_head_sha:
-        description: Reviewed private feature commit (empty only for an absent code-only branch)
-        required: false
-        default: ''
-        type: string
-      apply:
-        description: Apply verified private main update (unchecked is dry-run)
-        required: true
-        default: false
-        type: boolean
+  schedule:
+    - cron: "17 * * * *"
 
 permissions: {}
 concurrency:
@@ -39,23 +22,24 @@ concurrency:
 
 jobs:
   guard:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.HA_SYNC_SCHEDULE_ENABLED == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
     steps:
-      - name: Reject non-private or non-default-branch dispatch
+      - name: Reject untrusted event, repository or branch
         shell: bash
         env:
           REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [[ "$GITHUB_REF" != 'refs/heads/main' || "$REPOSITORY_PRIVATE" != 'true' || "$DEFAULT_BRANCH" != 'main' ]]; then
-            echo '::error::Dispatch only from the private repository default main branch.'
+          if [[ ( "$GITHUB_EVENT_NAME" != workflow_dispatch && "$GITHUB_EVENT_NAME" != schedule ) || "$GITHUB_REF" != 'refs/heads/main' || "$REPOSITORY_PRIVATE" != 'true' || "$DEFAULT_BRANCH" != 'main' ]]; then
+            echo '::error::Run only from the private repository default main branch via schedule or manual dispatch.'
             exit 1
           fi
   sync:
     needs: guard
-    if: ${{ github.ref == 'refs/heads/main' && github.event.repository.private == true && github.event.repository.default_branch == 'main' }}
+    if: ${{ needs.guard.result == 'success' && github.ref == 'refs/heads/main' && github.event.repository.private == true && github.event.repository.default_branch == 'main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -105,16 +89,13 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/ha-yaml-sync-venv"
           "$RUNNER_TEMP/ha-yaml-sync-venv/bin/python" -m pip install --isolated --disable-pip-version-check --no-deps --only-binary=:all: PyYAML==6.0.3
-      - name: Verify actual public merge and synchronize only when explicitly applied
+      - name: Discover and verify exactly one bound mirror promotion
         id: verified-sync
         shell: bash
         env:
           HA_SYNC_PRIVATE_TOKEN: ${{ github.token }}
           HA_SYNC_PUBLIC_REPOSITORY: ${{ vars.HA_PUBLIC_REPOSITORY }}
-          HA_SYNC_BRANCH: ${{ inputs.branch }}
-          HA_SYNC_PUBLIC_HEAD: ${{ inputs.public_head_sha }}
-          HA_SYNC_PUBLIC_MERGE: ${{ inputs.public_merge_sha }}
-          HA_SYNC_PRIVATE_HEAD: ${{ inputs.private_head_sha }}
-          HA_SYNC_APPLY: ${{ inputs.apply }}
+          HA_SYNC_ANCHOR_PUBLIC_SHA: ${{ vars.HA_SYNC_ANCHOR_PUBLIC_SHA }}
+          HA_SYNC_ANCHOR_PRIVATE_SHA: ${{ vars.HA_SYNC_ANCHOR_PRIVATE_SHA }}
         run: |
-          "$RUNNER_TEMP/ha-yaml-sync-venv/bin/python" -E -s -B "$RUNNER_TEMP/ha-yaml-verifier/scripts/yaml_flow.py" sync-private-action
+          "$RUNNER_TEMP/ha-yaml-sync-venv/bin/python" -E -s -B "$RUNNER_TEMP/ha-yaml-verifier/scripts/yaml_flow.py" discover-private-action
