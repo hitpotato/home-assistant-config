@@ -22,7 +22,8 @@ from tempfile import TemporaryDirectory
 
 from yaml_sync_proof import (
     ProofError, SyncState, _ancestor, _feature_ref, _private_path_scope, _sha,
-    local_feature, snapshot_pair, _git,
+    local_feature, snapshot_pair, _git, Promotion, SyncPlan, public_promotions,
+    select_discovered_promotion, MAX_DISCOVERY_PROMOTIONS,
 )
 
 MAIN = "refs/heads/main"
@@ -195,8 +196,19 @@ class GitOrigin:
         return self.url if self._workflow else "origin"
 
     def refs(self, feature: str | None = None) -> dict[str, str]:
+        return self._read_refs([MAIN] + ([_feature_ref(feature)] if feature is not None else []))
+
+    def binding_refs(self, heads: tuple[str, ...]) -> tuple[str, dict[str, str]]:
+        if not self.private or not self._workflow or len(heads) > MAX_DISCOVERY_PROMOTIONS:
+            raise ProofError("Explicit bounded private workflow binding lookup required")
+        names = {_sha(head): "refs/tags/ha-sync/" + _sha(head) for head in heads}
+        if len(names) != len(heads):
+            raise ProofError("Ambiguous private promotion binding lookup")
+        found = self._read_refs([MAIN, *names.values()])
+        return found[MAIN], {head: found[ref] for head, ref in names.items() if ref in found}
+
+    def _read_refs(self, wanted: list[str]) -> dict[str, str]:
         self.verify()
-        wanted = [MAIN] + ([_feature_ref(feature)] if feature is not None else [])
         raw = self._stdout(self._call("ls-remote", "--refs", self._destination(), *wanted, remote=True))
         result = {}
         try:
@@ -376,3 +388,88 @@ def run_workflow_sync(*, environment=None, runner=None):
         raise
     except Exception:
         raise ProofError("Cannot verify explicit private workflow inputs") from None
+
+
+class DiscoveredWorkflowTransport(GitSyncTransport):
+    """Pin actual tip and every exact private binding through the existing CAS."""
+    def __init__(self, public: GitOrigin, private: GitOrigin, *, tip: str, promotion: Promotion,
+                 private_base: str, bindings: dict[str, str]):
+        super().__init__(public, private)
+        self.tip, self.private_base = _sha(tip), _sha(private_base)
+        self.promotion = promotion
+        self.bindings = dict(bindings)
+        self.target = _sha(self.bindings[promotion.head])
+        self.feature_ref = _feature_ref("refs/heads/ha-sync/" + _sha(promotion.head))
+        self._applied = False
+
+    def read_state(self, feature_ref: str) -> SyncState:
+        if feature_ref != self.feature_ref:
+            raise ProofError("Unexpected discovered promotion reference")
+        if self.public.refs()[MAIN] != self.tip:
+            raise ProofError("Public main changed after discovery; start a fresh run")
+        main, bindings = self.private.binding_refs(tuple(self.bindings))
+        if bindings != self.bindings:
+            raise ProofError("Private promotion bindings changed after discovery")
+        if main != (self.target if self._applied else self.private_base):
+            raise ProofError("Private main changed after discovery; start a fresh run")
+        # The immutable first-parent scan already established that the actual
+        # tip has unchanged mirrors after this exact reviewed promotion merge.
+        return SyncState(self.promotion.merge, self.promotion.head, main, self.target, self.target)
+
+    def compare_and_swap(self, expected_main: str, target: str) -> bool:
+        if self._applied or expected_main != self.private_base or target != self.target:
+            raise ProofError("Unexpected discovered promotion update")
+        self.read_state(self.feature_ref)
+        result = super().compare_and_swap(expected_main, target)
+        if result is True:
+            self._applied = True
+        return result
+
+
+def run_discovered_workflow_sync(*, environment=None, runner=None) -> SyncPlan:
+    """Zero-input trusted private workflow. No implicit branch or token trust."""
+    from yaml_sync_app import LocalSyncFlow
+    env = os.environ if environment is None else environment
+    run = subprocess.run if runner is None else runner
+    try:
+        if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_EVENT_NAME") not in ("workflow_dispatch", "schedule")
+            or env.get("GITHUB_REF") != MAIN or env.get("GITHUB_SERVER_URL") != "https://github.com"):
+            raise ProofError("Private default-branch discovery workflow required")
+        anchor_public = _sha(env["HA_SYNC_ANCHOR_PUBLIC_SHA"])
+        anchor_private = _sha(env["HA_SYNC_ANCHOR_PRIVATE_SHA"])
+        checkout = _sha(env["GITHUB_SHA"])
+        private_repo = Path(env["GITHUB_WORKSPACE"])
+        public_url = "https://github.com/" + env["HA_SYNC_PUBLIC_REPOSITORY"] + ".git"
+        private_url = "https://github.com/" + env["GITHUB_REPOSITORY"] + ".git"
+        if github_identity(public_url) == github_identity(private_url):
+            raise ProofError("Distinct workflow repository identities required")
+        private = GitOrigin(private_repo, private_url, private=True, runner=run, workflow=True,
+                            workflow_token=env["HA_SYNC_PRIVATE_TOKEN"])
+        private.verify()
+        if _git(private_repo, "rev-parse", "--verify", "HEAD").strip() != checkout.encode("ascii"):
+            raise ProofError("Private checkout is not the approved workflow revision")
+        with TemporaryDirectory(prefix="public-yaml-discovery-") as root:
+            public_repo = Path(root).resolve() / "origin.git"
+            _init_public_data(public_repo, public_url, run)
+            public = GitOrigin(public_repo, public_url, private=False, runner=run, workflow=True)
+            tip = public.refs()[MAIN]
+            public.fetch_objects(tip)
+            promotions = public_promotions(public_repo, anchor_public, tip)
+            heads = tuple(p.head for p in promotions)
+            private_main, bindings = private.binding_refs(heads)
+            if private_main != checkout:
+                raise ProofError("Private main changed after dispatch; start a fresh run")
+            private.fetch_objects(anchor_private, private_main, *bindings.values())
+            promotion = select_discovered_promotion(public_repo, private_repo, anchor_public=anchor_public,
+                anchor_private=anchor_private, public_tip=tip, private_main=private_main, promotions=promotions, bindings=bindings)
+            if public.refs()[MAIN] != tip or private.binding_refs(heads) != (private_main, bindings):
+                raise ProofError("Origin references changed during discovery; start a fresh run")
+            if promotion is None:
+                return SyncPlan(tip, private_main, private_main, True)
+            transport = DiscoveredWorkflowTransport(public, private, tip=tip, promotion=promotion,
+                                                    private_base=private_main, bindings=bindings)
+            return LocalSyncFlow(public_repo, private_repo, transport).sync(transport.feature_ref, apply=True)
+    except ProofError:
+        raise
+    except Exception:
+        raise ProofError("Cannot verify private workflow discovery") from None

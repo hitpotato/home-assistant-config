@@ -251,3 +251,85 @@ def test_invalid_branch_ref(pair,ref):
 def test_same_repository_rejected(pair):
     with pytest.raises(ProofError,match="separate"):
         plan_sync(pair.public,pair.public,pair.state)
+
+
+from yaml_sync_proof import Promotion, public_promotions, select_discovered_promotion, verify_prepared_binding
+
+
+def select(pair, *, tip=None, private_main=None, bindings=None, anchor_public=None, anchor_private=None):
+    tip = pair.merged if tip is None else tip
+    anchor_public = pair.pub_base if anchor_public is None else anchor_public
+    promotions = public_promotions(pair.public, anchor_public, tip)
+    return select_discovered_promotion(pair.public, pair.private, anchor_public=anchor_public,
+        anchor_private=pair.pri_base if anchor_private is None else anchor_private,
+        public_tip=tip, private_main=pair.pri_base if private_main is None else private_main,
+        promotions=promotions, bindings={pair.pub_head:pair.pri_head} if bindings is None else bindings)
+
+
+def test_discovery_anchor_noop_and_single_promotion(pair):
+    assert select(pair, tip=pair.pub_base, bindings={}) is None
+    assert select(pair) == Promotion(pair.merged, pair.pub_head)
+    assert select(pair, private_main=pair.pri_head) is None
+
+
+def test_discovery_trailing_code_only_merge_and_squash(pair):
+    docs = {**PUBLIC_HEAD, "README.md": "synthetic"}
+    head = commit(pair.public, docs, (pair.merged,), label="docs head")
+    merge = commit(pair.public, docs, (pair.merged, head), label="docs merge")
+    final = commit(pair.public, {**docs, "other.md": "code-only squash"}, (merge,), label="code only squash")
+    assert public_promotions(pair.public, pair.pub_base, final) == (Promotion(pair.merged, pair.pub_head),)
+    assert select(pair, tip=final) == Promotion(pair.merged, pair.pub_head)
+    assert select(pair, tip=final, private_main=pair.pri_head) is None
+
+
+def test_discovery_multiple_pending_even_when_public_reverts(pair):
+    head = commit(pair.public, PUBLIC_BASE, (pair.merged,), label="revert public mirrors")
+    tip = commit(pair.public, PUBLIC_BASE, (pair.merged, head), label="merge revert")
+    private = commit(pair.private, PRIVATE_BASE, (pair.pri_head,), label="revert private mirrors")
+    bindings = {pair.pub_head:pair.pri_head, head:private}
+    with pytest.raises(ProofError, match="Multiple outstanding"):
+        select(pair, tip=tip, bindings=bindings)
+    assert select(pair, tip=tip, private_main=pair.pri_head, bindings=bindings) == Promotion(tip, head)
+    assert select(pair, tip=tip, private_main=private, bindings=bindings) is None
+
+
+@pytest.mark.parametrize("kind", ["side_anchor", "squash_yaml", "octopus", "wrong_head_tree", "missing", "symlink", "bounded"])
+def test_discovery_rejects_unverified_first_parent_history(pair, monkeypatch, kind):
+    anchor, tip = pair.pub_base, pair.merged
+    if kind == "side_anchor": anchor = pair.pub_head
+    elif kind == "squash_yaml": tip = commit(pair.public, PUBLIC_HEAD, (pair.pub_base,), label="yaml squash")
+    elif kind == "octopus": tip = commit(pair.public, PUBLIC_HEAD, (pair.pub_base,pair.pub_head,pair.merged), label="octopus")
+    elif kind == "wrong_head_tree":
+        head = commit(pair.public, PUBLIC_BASE, (pair.pub_base,), label="wrong head")
+        tip = commit(pair.public, PUBLIC_HEAD, (pair.pub_base,head), label="wrong actual merge")
+    elif kind == "missing": tip = commit(pair.public, {"automations.yaml":"[]\n"}, (pair.merged,), label="missing")
+    elif kind == "symlink": tip = commit(pair.public, PUBLIC_HEAD, (pair.merged,), modes={"configuration.yaml":"120000"}, label="symlink")
+    else: monkeypatch.setattr("yaml_sync_proof.MAX_DISCOVERY_COMMITS", 0)
+    with pytest.raises(ProofError):
+        public_promotions(pair.public, anchor, tip)
+
+
+@pytest.mark.parametrize("kind", ["missing", "duplicate_anchor", "wrong_private_main", "wrong_anchor", "unapproved_history"])
+def test_discovery_rejects_invalid_bindings_or_private_baseline(pair, kind):
+    bindings = {pair.pub_head:pair.pri_head}
+    private_main, anchor_private = pair.pri_base, pair.pri_base
+    if kind == "missing": bindings = {}
+    elif kind == "duplicate_anchor": bindings = {pair.pub_head:pair.pri_base}
+    elif kind == "wrong_private_main": private_main = commit(pair.private, PRIVATE_BASE, (pair.pri_base,), label="unanchored admin change")
+    elif kind == "wrong_anchor": anchor_private = pair.pri_head; private_main = pair.pri_head; bindings = {pair.pub_head:pair.pri_base}
+    else:
+        private_main = commit(pair.private, {**PRIVATE_HEAD, "other.txt":"synthetic"}, (pair.pri_base,), label="unapproved")
+        bindings = {pair.pub_head:private_main}
+    with pytest.raises(ProofError):
+        select(pair, private_main=private_main, bindings=bindings, anchor_private=anchor_private)
+
+
+def test_owner_prepared_binding_verifies_mirror_and_scope(pair):
+    args = dict(public_base=pair.pub_base,public_head=pair.pub_head,private_base=pair.pri_base,private_head=pair.pri_head)
+    assert verify_prepared_binding(pair.public,pair.private,**args)
+    assert not verify_prepared_binding(pair.public,pair.private,**{**args,"public_head":pair.pub_base,"private_head":pair.pri_base})
+    with pytest.raises(ProofError): verify_prepared_binding(pair.public,pair.private,**{**args,"public_head":pair.pub_base})
+    with pytest.raises(ProofError): verify_prepared_binding(pair.public,pair.private,**{**args,"private_head":pair.pri_base})
+    extra = commit(pair.private, {**PRIVATE_HEAD,"extra.txt":"synthetic"}, (pair.pri_base,), label="extra")
+    with pytest.raises(ProofError,match="Private changes outside"):
+        verify_prepared_binding(pair.public,pair.private,**{**args,"private_head":extra})
