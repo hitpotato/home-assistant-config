@@ -5,16 +5,16 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
-from sanitize_yaml import sanitize_yaml_pair
+from sanitize_yaml import assert_public_safe, sanitize_yaml_pair
 
 
 CONFIGURATION_NAME = "configuration.yaml"
 AUTOMATIONS_NAME = "automations.yaml"
 
 MASK_PATTERNS = (
-    (re.compile(r"masked_device_[0-9a-f]+"), "masked_device"),
-    (re.compile(r"masked_entity_[0-9a-f]+"), "masked_entity"),
-    (re.compile(r"notify\.mobile_app_public_phone_[0-9a-f]+"), "notify.mobile_app_public_phone"),
+    (re.compile(r"(?<![A-Za-z0-9_-])masked_device_[0-9a-f]{16}(?![A-Za-z0-9_-])"), "masked_device"),
+    (re.compile(r"(?<![A-Za-z0-9_-])masked_entity_[0-9a-f]{16}(?![A-Za-z0-9_-])"), "masked_entity"),
+    (re.compile(r"(?<![A-Za-z0-9_-])notify\.mobile_app_public_phone_[0-9a-f]{16}(?![A-Za-z0-9_-])"), "notify.mobile_app_public_phone"),
 )
 
 
@@ -74,7 +74,18 @@ def generated_private_yaml_pair(private_repo: Path) -> tuple[str, str]:
 def parity_mismatches(public_repo: Path, private_repo: Path) -> list[str]:
     """Return the tracked YAML filenames that do not match the private repo."""
     public_configuration, public_automations = load_yaml_pair(public_repo)
-    generated_configuration, generated_automations = generated_private_yaml_pair(private_repo)
+    unsafe = []
+    for name, value in ((CONFIGURATION_NAME, public_configuration), (AUTOMATIONS_NAME, public_automations)):
+        try:
+            assert_public_safe(value)
+        except ValueError:
+            unsafe.append(name)
+    if unsafe:
+        return unsafe
+    try:
+        generated_configuration, generated_automations = generated_private_yaml_pair(private_repo)
+    except ValueError:
+        raise SystemExit("Private YAML could not be safely sanitized; no parity success claimed") from None
 
     canonical_public = canonicalize_yaml_pair(public_configuration, public_automations)
     canonical_generated = canonicalize_yaml_pair(generated_configuration, generated_automations)

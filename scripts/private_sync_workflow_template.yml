@@ -1,0 +1,120 @@
+# TEMPLATE ONLY: install separately in the PRIVATE repository's .github/workflows.
+# Owner-reviewed, nonsecret private repo variables:
+#   HA_PUBLIC_REPOSITORY: OWNER/PUBLIC_REPO
+#   HA_SYNC_VERIFIER_SHA: full reviewed verifier commit on public main
+# No App/PAT or public-repo secret. After each public PR merge, dispatch on
+# private main. Keep the intended feature refs/objects reachable until verified.
+name: Verify and Sync Private YAML
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Matching feature branch (without refs/heads/)
+        required: true
+        type: string
+      public_head_sha:
+        description: Reviewed public feature commit (40 hex characters)
+        required: true
+        type: string
+      public_merge_sha:
+        description: Actual merged public main commit (40 hex characters)
+        required: true
+        type: string
+      private_head_sha:
+        description: Reviewed private feature commit (empty only for an absent code-only branch)
+        required: false
+        default: ''
+        type: string
+      apply:
+        description: Apply verified private main update (unchecked is dry-run)
+        required: true
+        default: false
+        type: boolean
+
+permissions: {}
+concurrency:
+  group: trusted-private-yaml-main
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Reject non-private or non-default-branch dispatch
+        shell: bash
+        env:
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$GITHUB_REF" != 'refs/heads/main' || "$REPOSITORY_PRIVATE" != 'true' || "$DEFAULT_BRANCH" != 'main' ]]; then
+            echo '::error::Dispatch only from the private repository default main branch.'
+            exit 1
+          fi
+  sync:
+    needs: guard
+    if: ${{ github.ref == 'refs/heads/main' && github.event.repository.private == true && github.event.repository.default_branch == 'main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout private default-branch revision only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+      - name: Extract reviewed verifier from immutable public main revision (anonymous)
+        id: trusted-verifier
+        shell: bash
+        env:
+          PUBLIC_REPO: ${{ vars.HA_PUBLIC_REPOSITORY }}
+          VERIFIER_SHA: ${{ vars.HA_SYNC_VERIFIER_SHA }}
+        run: |
+          fail() { echo '::error::Cannot verify the owner-pinned public verifier revision.'; exit 1; }
+          [[ "$PUBLIC_REPO" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$ ]] || fail
+          [[ "$PUBLIC_REPO" != *..* && "$PUBLIC_REPO" != *. && "$PUBLIC_REPO" != *./* ]] || fail
+          [[ "$(printf '%s' "$PUBLIC_REPO" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" ]] || fail
+          [[ "$VERIFIER_SHA" =~ ^[0-9a-f]{40}$ ]] || fail
+          umask 077
+          bare="$RUNNER_TEMP/ha-yaml-verifier-objects.git"
+          trusted="$RUNNER_TEMP/ha-yaml-verifier"
+          mkdir "$bare" "$trusted" "$trusted/scripts" || fail
+          safe_git() {
+            env -i PATH=/usr/bin:/bin HOME=/dev/null XDG_CONFIG_HOME=/dev/null LC_ALL=C \
+              GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 \
+              GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 \
+              /usr/bin/git -C "$bare" -c http.sslVerify=true -c http.followRedirects=false -c http.proxy= "$@"
+          }
+          safe_git init --bare >/dev/null 2>&1 || fail
+          safe_git fetch --no-tags --no-recurse-submodules --no-write-fetch-head \
+            "https://github.com/${PUBLIC_REPO}.git" refs/heads/main:refs/heads/reviewed-main >/dev/null 2>&1 || fail
+          [[ "$(safe_git rev-parse --verify "$VERIFIER_SHA^{commit}")" == "$VERIFIER_SHA" ]] || fail
+          safe_git merge-base --is-ancestor "$VERIFIER_SHA" refs/heads/reviewed-main || fail
+          for file in yaml_flow.py yaml_sync_proof.py yaml_sync_app.py yaml_sync_github.py check_yaml_parity.py sanitize_yaml.py; do
+            entry="$(safe_git ls-tree "$VERIFIER_SHA" -- "scripts/$file")" || fail
+            [[ "$entry" =~ ^100(644|755)\ blob\ [0-9a-f]{40}$'\t'"scripts/$file"$ ]] || fail
+            safe_git show "$VERIFIER_SHA:scripts/$file" > "$trusted/scripts/$file" || fail
+          done
+      - name: Install pinned YAML dependency without private token
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ha-yaml-sync-venv"
+          "$RUNNER_TEMP/ha-yaml-sync-venv/bin/python" -m pip install --isolated --disable-pip-version-check --no-deps --only-binary=:all: PyYAML==6.0.3
+      - name: Verify actual public merge and synchronize only when explicitly applied
+        id: verified-sync
+        shell: bash
+        env:
+          HA_SYNC_PRIVATE_TOKEN: ${{ github.token }}
+          HA_SYNC_PUBLIC_REPOSITORY: ${{ vars.HA_PUBLIC_REPOSITORY }}
+          HA_SYNC_BRANCH: ${{ inputs.branch }}
+          HA_SYNC_PUBLIC_HEAD: ${{ inputs.public_head_sha }}
+          HA_SYNC_PUBLIC_MERGE: ${{ inputs.public_merge_sha }}
+          HA_SYNC_PRIVATE_HEAD: ${{ inputs.private_head_sha }}
+          HA_SYNC_APPLY: ${{ inputs.apply }}
+        run: |
+          "$RUNNER_TEMP/ha-yaml-sync-venv/bin/python" -E -s -B "$RUNNER_TEMP/ha-yaml-verifier/scripts/yaml_flow.py" sync-private-action
