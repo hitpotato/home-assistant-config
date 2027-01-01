@@ -725,3 +725,147 @@ async def test_manual_target_selectors_during_final_decision(
     assert [c.service for c in light_service_calls] == (["turn_on"] if positive else ["turn_on", "turn_off"])
     await hass.services.async_call("automation", "turn_off", {"entity_id": automation_id}, blocking=True)
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize(
+    ("other_when", "context_kind"),
+    [
+        (when, kind)
+        for when in ("mid_cycle", "between_cycles", "before_first_motion")
+        for kind in ("direct_user", "anonymous_native", "other_automation")
+    ] + [
+        ("stale_group_off", "anonymous_native"),
+        ("group_unknown", "anonymous_native"),
+        ("recovered_before_repeat", "direct_user"),
+        ("unavailable_member", "anonymous_native"),
+    ],
+)
+@pytest.mark.freeze_time("2026-05-05 03:30:00-07:00")
+async def test_night_light_repeat_requires_room_dark(
+    hass, late_night_dim_light_config, input_boolean_service_calls, freezer,
+    other_when, context_kind,
+):
+    """Apply the original room-dark eligibility to each new Window cycle."""
+    import asyncio
+    from homeassistant.core import Context
+
+    hold = "input_boolean.bedroom_night_light_manual_hold"
+    motion = "binary_sensor.myggspray_wrlss_mtn_sensor_occupancy"
+    window = "light.window_light"
+    desk = "light.desk_light"
+    group = "light.bedroom_lights"
+    members = [window, desk, "light.tv_light", "light.bed_light"]
+    automation = "automation.bedroom_late_night_dim_light_mode"
+    for entity, value in {
+        "input_boolean.automations_enabled": "on",
+        "input_boolean.sleeping_mode": "on", "input_boolean.focus_mode": "off",
+        hold: "off", motion: "off", **{member: "off" for member in members},
+    }.items():
+        hass.states.async_set(entity, value)
+    if other_when == "unavailable_member":
+        hass.states.async_set(desk, "unavailable")
+
+    # Use a registered native HA Light Group source, not just a synthetic
+    # group-shaped state. Template expand() recognizes native group sources.
+    from homeassistant.helpers.template import expand
+    assert await async_setup_component(hass, "light", {"light": [{
+        "platform": "group", "name": "Bedroom Lights", "entities": members,
+    }]})
+    await hass.async_block_till_done()
+    assert {item.entity_id for item in expand(hass, group)} == set(members)
+
+    def report_group(context=None):
+        # Default light-group "any" semantics: known ON if any member is ON;
+        # otherwise known OFF if another member is known OFF.
+        state = "on" if any(hass.states.is_state(m, "on") for m in members) else "off"
+        hass.states.async_set(group, state, {"entity_id": members}, context=context)
+
+    report_group()
+    calls = []
+
+    async def set_members(call, state):
+        targets = call.data["entity_id"]
+        targets = [targets] if isinstance(targets, str) else targets
+        for entity in targets:
+            calls.append((state, entity))
+            attrs = NIGHT_ATTRS if state == "on" and entity == window else (
+                {"brightness": 120} if state == "on" else {}
+            )
+            hass.states.async_set(entity, state, attrs, context=call.context)
+        report_group(call.context)
+
+    async def on(call):
+        await set_members(call, "on")
+
+    async def off(call):
+        await set_members(call, "off")
+
+    hass.services.async_register("light", "turn_on", on)
+    hass.services.async_register("light", "turn_off", off)
+    assert await async_setup_component(hass, "automation", late_night_dim_light_config)
+    await hass.async_block_till_done()
+
+    async def drain():
+        for _ in range(50):
+            await asyncio.sleep(0)
+
+    async def tick(seconds):
+        freezer.tick(timedelta(seconds=seconds))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await drain()
+
+    async def set_desk(state):
+        if context_kind == "anonymous_native":
+            hass.states.async_set(desk, state, {"brightness": 120} if state == "on" else {},
+                                  context=Context())
+            report_group()
+        else:
+            context = (Context(user_id="manual") if context_kind == "direct_user"
+                       else Context(parent_id=Context().id))
+            await hass.services.async_call("light", "turn_" + state, {"entity_id": desk},
+                                           blocking=True, context=context)
+        await drain()
+
+    def window_actions():
+        return [state for state, entity in calls if entity == window]
+
+    if other_when == "before_first_motion":
+        await set_desk("on")
+    hass.states.async_set(motion, "on")
+    await tick(0)
+    if other_when == "before_first_motion":
+        assert window_actions() == []
+        return
+    try:
+        assert window_actions() == ["on"]
+        await tick(3)
+        if other_when in ("mid_cycle", "recovered_before_repeat", "stale_group_off"):
+            await set_desk("on")
+        await tick(48)
+        await tick(0.2)
+        # An independently lit Desk does not take ownership of the Window.
+        # The current auto-owned Window must finish normal shutdown.
+        assert window_actions() == ["on", "off"]
+        assert hass.states.is_state(hold, "off")
+        if other_when == "between_cycles":
+            await set_desk("on")
+        elif other_when == "stale_group_off":
+            assert hass.states.is_state(desk, "on")
+            hass.states.async_set(group, "off", {"entity_id": members})
+            await drain()
+        elif other_when == "group_unknown":
+            hass.states.async_set(group, "unknown", {"entity_id": members})
+            await drain()
+        elif other_when == "recovered_before_repeat":
+            await set_desk("off")
+
+        # Motion is still ON; every new cycle must recheck the room.
+        await tick(5)
+        expected_repeat = other_when in ("recovered_before_repeat", "unavailable_member")
+        assert window_actions() == ["on", "off"] + (["on"] if expected_repeat else [])
+        assert hass.states.is_state(hold, "off")
+        if other_when in ("mid_cycle", "between_cycles", "stale_group_off"):
+            assert hass.states.is_state(desk, "on")
+    finally:
+        await hass.services.async_call("automation", "turn_off", {"entity_id": automation}, blocking=True)
+        await hass.async_block_till_done()

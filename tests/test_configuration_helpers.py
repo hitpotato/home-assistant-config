@@ -11,7 +11,7 @@ from pytest_homeassistant_custom_component.common import async_fire_time_changed
 @pytest.mark.parametrize("end", ["cancel", "finish", "expire"])
 async def test_hold_default_after_override(hass, bedroom_timer_config, end):
     entity = "timer.bedroom_occupancy_hold"
-    assert not bedroom_timer_config["timer"]["bedroom_occupancy_hold"].get("restore", False)
+    assert bedroom_timer_config["timer"]["bedroom_occupancy_hold"]["restore"] is True
     assert await async_setup_component(hass, "timer", bedroom_timer_config)
 
     async def call(service, **data):
