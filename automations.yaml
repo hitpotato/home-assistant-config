@@ -1,4 +1,21 @@
 - actions:
+  - variables:
+      episode: "{{ states.binary_sensor.pm25_alert_active.last_changed.isoformat() if is_state('binary_sensor.pm25_alert_active', 'on') else '' }}"
+  - condition: template
+    value_template: "{{ not episode or states('input_text.pm25_notified_episode') != episode }}"
+  - wait_template: >-
+      {{ not (is_state('input_boolean.automations_enabled', 'on') and
+         states('sensor.alpstuga_air_quality_monitor_pm2_5') | float(0) > 40) }}
+    timeout:
+      # Reload replaces the running automation, not the continuous high episode.
+      seconds: >-
+        {% set elapsed = [0, as_timestamp(now()) - as_timestamp(episode)] | max
+           if episode and trigger.platform == 'event' else 0 %}
+        {{ [0, 20 - elapsed] | max }}
+  - condition: template
+    value_template: >-
+      {{ not wait.completed and is_state('input_boolean.automations_enabled', 'on') and
+         states('sensor.alpstuga_air_quality_monitor_pm2_5') | float(0) > 40 }}
   - action: notify.mobile_app_public_phone_219d4b8e97d77b29
     data:
       data:
@@ -10,23 +27,52 @@
       message: "PM2.5 is high! Current level: {{ states('sensor.alpstuga_air_quality_monitor_pm2_5')\
         \ }} \xB5g/m\xB3"
     metadata: {}
+  - condition: template
+    value_template: "{{ episode != '' }}"
+  - action: input_text.set_value
+    target:
+      entity_id: input_text.pm25_notified_episode
+    data:
+      value: "{{ episode }}"
   alias: PM2.5 alert
   conditions:
   - condition: state
     entity_id: input_boolean.automations_enabled
     state: 'on'
+  - condition: numeric_state
+    entity_id: sensor.alpstuga_air_quality_monitor_pm2_5
+    above: 40
+  - condition: template
+    value_template: "{{ trigger.platform != 'event' or this.attributes.current == 0 }}"
   description: ''
   id: '1770454261000'
-  mode: single
+  mode: restart
   triggers:
-  - above: 40
-    entity_id: sensor.alpstuga_air_quality_monitor_pm2_5
-    for:
-      hours: 0
-      minutes: 0
-      seconds: 20
-    trigger: numeric_state
+  - trigger: state
+    entity_id: binary_sensor.pm25_alert_active
+    to: 'on'
+  - trigger: homeassistant
+    event: start
+  - trigger: event
+    event_type: automation_reloaded
 - actions:
+  - variables:
+      episode: "{{ states.binary_sensor.co2_alert_active.last_changed.isoformat() if is_state('binary_sensor.co2_alert_active', 'on') else '' }}"
+  - condition: template
+    value_template: "{{ not episode or states('input_text.co2_notified_episode') != episode }}"
+  - wait_template: >-
+      {{ not (is_state('input_boolean.automations_enabled', 'on') and
+         states('sensor.alpstuga_air_quality_monitor_carbon_dioxide') | float(0) > 1000) }}
+    timeout:
+      # Reload replaces the running automation, not the continuous high episode.
+      seconds: >-
+        {% set elapsed = [0, as_timestamp(now()) - as_timestamp(episode)] | max
+           if episode and trigger.platform == 'event' else 0 %}
+        {{ [0, 60 - elapsed] | max }}
+  - condition: template
+    value_template: >-
+      {{ not wait.completed and is_state('input_boolean.automations_enabled', 'on') and
+         states('sensor.alpstuga_air_quality_monitor_carbon_dioxide') | float(0) > 1000 }}
   - action: notify.mobile_app_public_phone_219d4b8e97d77b29
     data:
       data:
@@ -38,30 +84,39 @@
       message: 'CO2 is high! Current level: {{ states(''sensor.alpstuga_air_quality_monitor_carbon_dioxide'')
         }} ppm'
     metadata: {}
+  - condition: template
+    value_template: "{{ episode != '' }}"
+  - action: input_text.set_value
+    target:
+      entity_id: input_text.co2_notified_episode
+    data:
+      value: "{{ episode }}"
   alias: CO2 Alert
   conditions:
   - condition: state
     entity_id: input_boolean.automations_enabled
     state: 'on'
+  - condition: numeric_state
+    entity_id: sensor.alpstuga_air_quality_monitor_carbon_dioxide
+    above: 1000
+  - condition: template
+    value_template: "{{ trigger.platform != 'event' or this.attributes.current == 0 }}"
   description: ''
   id: '1770455525782'
-  mode: single
+  mode: restart
   triggers:
-  - above: 1000
-    entity_id: sensor.alpstuga_air_quality_monitor_carbon_dioxide
-    for:
-      hours: 0
-      minutes: 1
-      seconds: 0
-    trigger: numeric_state
+  - trigger: state
+    entity_id: binary_sensor.co2_alert_active
+    to: 'on'
+  - trigger: homeassistant
+    event: start
+  - trigger: event
+    event_type: automation_reloaded
 - actions:
   - choose:
     - conditions:
       - condition: trigger
         id: schedule_update
-      - condition: state
-        entity_id: input_boolean.bedroom_auto_on_enabled
-        state: 'on'
       - condition: template
         value_template: "{{ expand('light.bedroom_lights')\n   | selectattr('state',\
           \ 'eq', 'on') | list | count > 0 }}\n"
@@ -87,9 +142,6 @@
         condition: numeric_state
         entity_id: sensor.myggspray_wrlss_mtn_sensor_illuminance
       sequence:
-      - action: input_boolean.turn_on
-        target:
-          entity_id: input_boolean.bedroom_auto_on_enabled
       - action: light.turn_on
         data:
           brightness_pct: '{% set lux = states(''sensor.myggspray_wrlss_mtn_sensor_illuminance'')
@@ -104,16 +156,15 @@
     - conditions:
       - condition: trigger
         id: door_open
-      - condition: template
-        value_template: "{{ expand('light.bedroom_lights')\n   | selectattr('state',\
-          \ 'eq', 'on') | list | count == 0 }}\n"
       - below: 15
         condition: numeric_state
         entity_id: sensor.myggspray_wrlss_mtn_sensor_illuminance
       sequence:
-      - action: input_boolean.turn_on
-        target:
-          entity_id: input_boolean.bedroom_auto_on_enabled
+      - variables:
+          owner: "{{ states[this.entity_id].context.id }}"
+          candidates: >-
+            {{ expand('light.bedroom_lights') | rejectattr('entity_id', 'eq', 'light.bedroom_lights')
+               | selectattr('state', 'eq', 'off') | map(attribute='entity_id') | list }}
       - action: light.turn_on
         data:
           brightness_pct: '{% set lux = states(''sensor.myggspray_wrlss_mtn_sensor_illuminance'')
@@ -125,12 +176,54 @@
           transition: 1
         target:
           entity_id: light.bedroom_lights
+      - condition: template
+        value_template: "{{ candidates | count > 0 }}"
+      - variables:
+          confirmed_at: "{{ now().isoformat() }}"
+      # Door and lux can change normally. Even a recovered outage cancels cleanup.
+      - condition: template
+        value_template: >-
+          {{ is_state('binary_sensor.bedroom_door_lux_valid', 'on') and
+             states.binary_sensor.bedroom_door_lux_valid.last_changed <= trigger.to_state.last_changed }}
+      - wait_template: >-
+          {{ not is_state('binary_sensor.bedroom_door_lux_valid', 'on') or
+             states('binary_sensor.myggbett_door_window_sensor_door') not in ['on', 'off'] or
+             not is_number(states('sensor.myggspray_wrlss_mtn_sensor_illuminance')) }}
+        timeout: '00:03:00'
+      # Check continuous inactivity since the door edge, including time in light.turn_on.
+      - condition: template
+        value_template: >-
+          {% set since = trigger.to_state.last_changed %}
+          {% set inactive = ['input_boolean.sleeping_mode', 'input_boolean.focus_mode',
+              'input_boolean.bedroom_sleep_override_active', 'input_boolean.bedroom_focus_override_active',
+              'binary_sensor.bedroom_occupancy', 'binary_sensor.myggspray_wrlss_mtn_sensor_occupancy',
+              'switch.grillplats_plug', 'media_player.bedroom_sony_tv_remote'] %}
+          {% set enabled = ['input_boolean.automations_enabled', 'input_boolean.bedroom_auto_on_enabled'] %}
+          {{ not wait.completed and
+             is_state('binary_sensor.bedroom_door_lux_valid', 'on') and
+             states.binary_sensor.bedroom_door_lux_valid.last_changed <= since and
+             states('binary_sensor.myggbett_door_window_sensor_door') in ['on', 'off'] and
+             is_number(states('sensor.myggspray_wrlss_mtn_sensor_illuminance')) and
+             expand(inactive) | selectattr('state', 'eq', 'off')
+               | selectattr('last_changed', 'le', since) | list | count == inactive | count and
+             expand(enabled) | selectattr('state', 'eq', 'on')
+               | selectattr('last_changed', 'le', since) | list | count == enabled | count and
+             is_state('timer.bedroom_occupancy_hold', 'idle') and
+             states.timer.bedroom_occupancy_hold.last_changed <= since }}
+      - variables:
+          owned: >-
+            {{ expand(candidates) | selectattr('state', 'eq', 'on')
+               | selectattr('context.id', 'eq', owner)
+               | selectattr('last_updated', 'le', as_datetime(confirmed_at))
+               | map(attribute='entity_id') | list }}
+      - condition: template
+        value_template: "{{ owned | count > 0 }}"
+      - action: light.turn_off
+        target:
+          entity_id: "{{ owned }}"
     - conditions:
       - condition: trigger
         id: manual_on
-      - condition: state
-        entity_id: input_boolean.bedroom_auto_on_enabled
-        state: 'on'
       - below: 15
         condition: numeric_state
         entity_id: sensor.myggspray_wrlss_mtn_sensor_illuminance
@@ -163,6 +256,17 @@
   - condition: state
     entity_id: input_boolean.bedroom_focus_override_active
     state: 'off'
+  - condition: state
+    entity_id: input_boolean.bedroom_auto_on_enabled
+    state: 'on'
+  - condition: template
+    value_template: >-
+      {{ trigger.id != 'manual_on' or trigger.to_state.context.id != this.context.id }}
+  - condition: template
+    value_template: >-
+      {{ trigger.id != 'door_open' or
+         (is_state('light.bedroom_lights', 'off') and
+          expand('light.bedroom_lights') | rejectattr('state', 'eq', 'off') | list | count == 0) }}
   description: Manages auto-on logic using native brightness and color templates.
   id: '1773020624303'
   mode: restart
@@ -213,16 +317,13 @@
     state: 'off'
   - condition: template
     value_template: >-
-      {% set focus = states.automation.bedroom_focus_mode_sync %}
-      {{ trigger.entity_id != 'light.desk_light'
-         or focus is undefined or focus is none
-         or trigger.to_state.context.id != focus.context.id }}
+      {{ trigger.to_state.context.user_id is not none and
+         trigger.to_state.context.parent_id is none }}
   - condition: template
-    value_template: "{{ expand('light.bedroom_lights')\n   | selectattr('state', 'eq',\
-      \ 'on') | list | count == 0 }}\n"
-  description: When the user manually turns off all bedroom lights while still in
-    the room, disable the AL switch so motion does not override their choice. The
-    AL switch resets back to on when the room becomes vacant (Safe Auto-Off).
+    value_template: >-
+      {% set members = state_attr('light.bedroom_lights', 'entity_id') or ['light.bedroom_lights'] %}
+      {{ expand(members) | selectattr('state', 'eq', 'off') | list | count == members | count }}
+  description: Respect a direct user shutdown until Safe Auto-Off confirms vacancy.
   id: '1775000000004'
   mode: single
   triggers:
@@ -231,6 +332,7 @@
     - light.bed_light
     - light.window_light
     - light.desk_light
+    from: 'on'
     to: 'off'
     trigger: state
 - actions:
@@ -251,12 +353,22 @@
         entity_id: binary_sensor.myggspray_wrlss_mtn_sensor_occupancy
         state: 'on'
       sequence:
+      - variables:
+          hold_epoch: >-
+            {{ [states.input_boolean.automations_enabled.last_changed,
+                states.binary_sensor.myggspray_wrlss_mtn_sensor_occupancy.last_changed] | map('string') | list }}
       - action: timer.start
         data:
           duration: 01:30:00
         target:
           entity_id: timer.bedroom_occupancy_hold
       - if:
+        - condition: template
+          value_template: >-
+            {{ is_state('input_boolean.automations_enabled', 'on') and
+               is_state('binary_sensor.myggspray_wrlss_mtn_sensor_occupancy', 'on') and
+               hold_epoch == ([states.input_boolean.automations_enabled.last_changed,
+                               states.binary_sensor.myggspray_wrlss_mtn_sensor_occupancy.last_changed] | map('string') | list) }}
         - condition: state
           entity_id: input_boolean.bedroom_auto_on_enabled
           state: 'on'
@@ -265,6 +377,11 @@
           state: 'off'
         - condition: state
           entity_id: input_boolean.focus_mode
+          state: 'off'
+        - condition: state
+          entity_id:
+          - input_boolean.bedroom_sleep_override_active
+          - input_boolean.bedroom_focus_override_active
           state: 'off'
         - condition: template
           value_template: "{{ expand('light.bedroom_lights')\n   | selectattr('state',\
@@ -287,11 +404,6 @@
     - conditions:
       - condition: trigger
         id: tv_changed
-      - condition: template
-        value_template: "{{ trigger.from_state is not none\n   and trigger.to_state\
-          \ is not none\n   and (\n     trigger.from_state.state not in ['off', 'idle',\
-          \ 'unavailable']\n     or trigger.to_state.state not in ['off', 'idle',\
-          \ 'unavailable']\n   ) }}\n"
       sequence:
       - action: timer.start
         data:
@@ -342,10 +454,23 @@
     event_type: timer.finished
     id: hold_timer_finished
     trigger: event
-  - entity_id: media_player.sony_tv
+  - entity_id: media_player.bedroom_sony_tv_remote
+    from: 'off'
+    to: 'on'
     id: tv_changed
     trigger: state
+  - entity_id: media_player.bedroom_sony_tv_remote
+    from: 'on'
+    to: 'off'
+    id: tv_changed
+    trigger: state
+  # State edges involving on only; attribute updates do not restart the timer.
   - entity_id: switch.grillplats_plug
+    from: 'on'
+    id: plug_changed
+    trigger: state
+  - entity_id: switch.grillplats_plug
+    to: 'on'
     id: plug_changed
     trigger: state
   - entity_id: input_boolean.automations_enabled
@@ -353,44 +478,146 @@
     id: automations_reenabled
     to: 'on'
     trigger: state
-- actions:
-  - action: light.turn_off
-    data:
-      transition: 5
-    target:
-      entity_id: light.bedroom_lights
-  - action: input_boolean.turn_on
-    target:
-      entity_id: input_boolean.bedroom_auto_on_enabled
-  alias: 'Bedroom: Safe Auto-Off When Vacant'
+- alias: 'Bedroom: Safe Auto-Off When Vacant'
+  id: '1773026091419'
+  description: Requires a real vacancy edge and one uninterrupted minute of known inactivity.
+  mode: restart
+  triggers:
+  - trigger: state
+    entity_id: binary_sensor.bedroom_occupancy
+    from: 'on'
+    to: 'off'
+    id: vacancy_started
+  - trigger: state
+    entity_id: binary_sensor.bedroom_occupancy
+    from: 'off'
+    id: cancel_vacancy
+  - trigger: state
+    entity_id: input_boolean.automations_enabled
+    from:
+    - 'off'
+    - 'unknown'
+    - 'unavailable'
+    to: 'on'
+    id: cancel_vacancy
+  - trigger: template
+    value_template: >-
+      {{ is_state('input_boolean.bedroom_vacancy_pending', 'on') and
+         is_state('input_boolean.automations_enabled', 'on') and
+         is_state('binary_sensor.bedroom_occupancy', 'off') and
+         is_state('binary_sensor.myggspray_wrlss_mtn_sensor_occupancy', 'off') and
+         is_state('media_player.bedroom_sony_tv_remote', 'off') and
+         is_state('switch.grillplats_plug', 'off') and
+         is_state('timer.bedroom_occupancy_hold', 'idle') }}
+    for: '00:01:00'
+    id: vacancy_confirmed
   conditions:
   - condition: state
     entity_id: input_boolean.automations_enabled
     state: 'on'
-  - condition: state
-    entity_id: binary_sensor.bedroom_occupancy
-    state: 'off'
-  - condition: state
-    entity_id: media_player.sony_tv
-    state: 'off'
-  - condition: state
-    entity_id: input_boolean.focus_mode
-    state: 'off'
-  - condition: state
-    entity_id: switch.grillplats_plug
-    state: 'off'
-  description: Turns off the lights after 1 minute of vacancy when the TV and monitored
-    plug are also off.
-  id: '1773026091419'
-  mode: restart
-  triggers:
-  - entity_id: binary_sensor.bedroom_occupancy
-    for:
-      minutes: 1
-    from: 'on'
-    to: 'off'
-    trigger: state
+  actions:
+  - choose:
+    - conditions:
+      - condition: trigger
+        id: vacancy_started
+      - condition: state
+        entity_id: binary_sensor.bedroom_occupancy
+        state: 'off'
+      sequence:
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.bedroom_vacancy_pending
+    - conditions:
+      - condition: trigger
+        id: cancel_vacancy
+      - condition: state
+        entity_id: input_boolean.bedroom_vacancy_pending
+        state: 'on'
+      sequence:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.bedroom_vacancy_pending
+    - conditions:
+      - condition: trigger
+        id: vacancy_confirmed
+      sequence:
+      - variables:
+          vacancy_inputs:
+          - input_boolean.bedroom_vacancy_pending
+          - input_boolean.automations_enabled
+          - binary_sensor.bedroom_occupancy
+          - binary_sensor.myggspray_wrlss_mtn_sensor_occupancy
+          - media_player.bedroom_sony_tv_remote
+          - switch.grillplats_plug
+          - timer.bedroom_occupancy_hold
+          confirmed: >-
+            {% set inputs = expand(vacancy_inputs) %}
+            {{ [inputs | map(attribute='state') | list,
+                inputs | map(attribute='last_changed') | map('string') | list] }}
+      # Don't consume the vacancy before the blocking actions. If fresh evidence
+      # is interrupted, the same vacancy must be able to wait a new safe minute.
+      - condition: template
+        value_template: >-
+          {% set inputs = expand(vacancy_inputs) %}
+          {{ is_state('input_boolean.automations_enabled', 'on') and
+             is_state('input_boolean.bedroom_vacancy_pending', 'on') and
+             is_state('binary_sensor.bedroom_occupancy', 'off') and
+             is_state('binary_sensor.myggspray_wrlss_mtn_sensor_occupancy', 'off') and
+             is_state('media_player.bedroom_sony_tv_remote', 'off') and
+             is_state('switch.grillplats_plug', 'off') and
+             is_state('timer.bedroom_occupancy_hold', 'idle') and
+             confirmed == [inputs | map(attribute='state') | list,
+                           inputs | map(attribute='last_changed') | map('string') | list] }}
+      - if:
+        - condition: state
+          entity_id: input_boolean.focus_mode
+          state: 'off'
+        # During Sleep, only the dedicated night-light run can claim a lit window.
+        # A group command would bypass its manual/unknown-ownership guard.
+        - condition: template
+          value_template: >-
+            {{ is_state('input_boolean.sleeping_mode', 'off') or
+               (is_state('input_boolean.sleeping_mode', 'on') and
+                is_state('input_boolean.bedroom_night_light_manual_hold', 'off') and
+                is_state('light.window_light', 'off')) }}
+        then:
+        - action: light.turn_off
+          data:
+            transition: 5
+          target:
+            entity_id: light.bedroom_lights
+        - condition: template
+          value_template: >-
+            {% set inputs = expand(vacancy_inputs) %}
+            {{ confirmed == [inputs | map(attribute='state') | list,
+                             inputs | map(attribute='last_changed') | map('string') | list] }}
+        - if:
+          - condition: state
+            entity_id:
+            - input_boolean.sleeping_mode
+            - input_boolean.focus_mode
+            - input_boolean.bedroom_sleep_override_active
+            - input_boolean.bedroom_focus_override_active
+            state: 'off'
+          then:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.bedroom_auto_on_enabled
+      - condition: template
+        value_template: >-
+          {% set inputs = expand(vacancy_inputs) %}
+          {{ confirmed == [inputs | map(attribute='state') | list,
+                           inputs | map(attribute='last_changed') | map('string') | list] }}
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.bedroom_vacancy_pending
 - actions:
+  - variables:
+      night_owner: "{{ states[this.entity_id].context.id }}"
+      control_epoch: >-
+        {{ [states.input_boolean.automations_enabled.last_changed,
+            states.input_boolean.sleeping_mode.last_changed,
+            states.input_boolean.focus_mode.last_changed] | map('string') | list }}
   - repeat:
       sequence:
       - action: light.turn_on
@@ -400,14 +627,90 @@
           transition: 2
         target:
           entity_id: light.window_light
-      - continue_on_timeout: true
-        timeout: 00:00:50
-        wait_for_trigger:
-        - entity_id: binary_sensor.myggspray_wrlss_mtn_sensor_occupancy
-          for:
-            seconds: 2
-          to: 'off'
-          trigger: state
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and
+             is_state('input_boolean.sleeping_mode', 'on') and
+             is_state('input_boolean.focus_mode', 'off') and
+             control_epoch == ([states.input_boolean.automations_enabled.last_changed,
+                                states.input_boolean.sleeping_mode.last_changed,
+                                states.input_boolean.focus_mode.last_changed] | map('string') | list) }}
+      # The light must actually report this run as owner, not merely be lit.
+      - if:
+        - condition: template
+          value_template: >-
+            {{ not (is_state('light.window_light', 'on') and
+               states.light.window_light.context.id == night_owner) }}
+        then:
+        - action: input_boolean.turn_on
+          target:
+            entity_id: input_boolean.bedroom_night_light_manual_hold
+        - stop: Night-light ownership cannot be proved
+      - variables:
+          night_settings: "{{ dict(states.light.window_light.attributes) }}"
+      # The off edge may have happened while the turn_on service was in flight.
+      # Require the same two-second debounce even when that edge was missed.
+      - variables:
+          motion_off_epoch: >-
+            {{ states.binary_sensor.myggspray_wrlss_mtn_sensor_occupancy.last_changed | string
+               if is_state('binary_sensor.myggspray_wrlss_mtn_sensor_occupancy', 'off') else '' }}
+      - if:
+        - condition: template
+          value_template: "{{ motion_off_epoch != '' }}"
+        then:
+        - delay: '00:00:02'
+      - if:
+        - condition: template
+          value_template: >-
+            {{ not (motion_off_epoch != '' and
+               is_state('binary_sensor.myggspray_wrlss_mtn_sensor_occupancy', 'off') and
+               motion_off_epoch == states.binary_sensor.myggspray_wrlss_mtn_sensor_occupancy.last_changed | string) }}
+        then:
+        - continue_on_timeout: true
+          timeout: 00:00:50
+          wait_for_trigger:
+          - entity_id: binary_sensor.myggspray_wrlss_mtn_sensor_occupancy
+            for:
+              seconds: 2
+            to: 'off'
+            trigger: state
+          - trigger: state
+            entity_id:
+            - input_boolean.automations_enabled
+            - input_boolean.sleeping_mode
+            from: 'on'
+          - trigger: state
+            entity_id: input_boolean.focus_mode
+            from: 'off'
+          - trigger: state
+            entity_id: input_boolean.bedroom_night_light_manual_hold
+            from: 'off'
+          - trigger: template
+            value_template: >-
+              {{ not is_state('light.window_light', 'on') or
+                 states.light.window_light.context.id != night_owner }}
+      # A later owner (including the user or a new mode) may now control the light.
+      # Never let an obsolete night-light run issue a shutdown after control changed.
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and
+             is_state('input_boolean.sleeping_mode', 'on') and
+             is_state('input_boolean.focus_mode', 'off') and
+             is_state('input_boolean.bedroom_night_light_manual_hold', 'off') and
+             control_epoch == ([states.input_boolean.automations_enabled.last_changed,
+                                states.input_boolean.sleeping_mode.last_changed,
+                                states.input_boolean.focus_mode.last_changed] | map('string') | list) }}
+      - if:
+        - condition: template
+          value_template: >-
+            {{ not (is_state('light.window_light', 'on') and
+               states.light.window_light.context.id == night_owner and
+               dict(states.light.window_light.attributes) == night_settings) }}
+        then:
+        - action: input_boolean.turn_on
+          target:
+            entity_id: input_boolean.bedroom_night_light_manual_hold
+        - stop: A later or unknown owner controls the window light
       - action: light.turn_off
         data:
           transition: 2
@@ -415,6 +718,18 @@
           entity_id: light.window_light
       - delay: 00:00:04
       while:
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and
+             is_state('input_boolean.sleeping_mode', 'on') and
+             is_state('input_boolean.focus_mode', 'off') and
+             is_state('input_boolean.bedroom_night_light_manual_hold', 'off') and
+             control_epoch == ([states.input_boolean.automations_enabled.last_changed,
+                                states.input_boolean.sleeping_mode.last_changed,
+                                states.input_boolean.focus_mode.last_changed] | map('string') | list) }}
+      - condition: state
+        entity_id: light.window_light
+        state: 'off'
       - condition: state
         entity_id: binary_sensor.myggspray_wrlss_mtn_sensor_occupancy
         state: 'on'
@@ -432,6 +747,12 @@
   - condition: state
     entity_id: input_boolean.focus_mode
     state: 'off'
+  - condition: state
+    entity_id:
+    - light.window_light
+    - light.bedroom_lights
+    - input_boolean.bedroom_night_light_manual_hold
+    state: 'off'
   - condition: template
     value_template: "{{ expand('light.bedroom_lights')\n   | selectattr('state', 'eq',\
       \ 'on') | list | count == 0 }}\n"
@@ -443,6 +764,64 @@
   - entity_id: binary_sensor.myggspray_wrlss_mtn_sensor_occupancy
     to: 'on'
     trigger: state
+- alias: 'Bedroom: Preserve Manual Night Light Control'
+  id: '1775000000006'
+  description: Preserve explicit manual control and fail closed on uncertain light ownership until a new Sleep session.
+  mode: queued
+  triggers:
+  - trigger: state
+    entity_id: input_boolean.sleeping_mode
+    from: 'off'
+    to: 'on'
+    id: new_sleep
+  - trigger: state
+    entity_id: light.window_light
+    id: light_changed
+  - trigger: event
+    event_type: call_service
+    event_data:
+      domain: light
+    id: light_service
+  conditions:
+  - condition: template
+    value_template: >-
+      {% if trigger.id == 'new_sleep' %}
+        {{ true }}
+      {% elif not is_state('input_boolean.sleeping_mode', 'on') %}
+        {{ false }}
+      {% elif trigger.id == 'light_changed' and trigger.to_state is not none %}
+        {{ (trigger.to_state.context.user_id is not none and trigger.to_state.context.parent_id is none) or
+           (state_attr('automation.bedroom_late_night_dim_light_mode', 'current') | int(0) > 0 and
+            (trigger.to_state.state not in ['on', 'off'] or
+             trigger.to_state.context.id != states.automation.bedroom_late_night_dim_light_mode.context.id)) }}
+      {% elif trigger.id == 'light_service' %}
+        {% set ids = trigger.event.data.service_data.get('entity_id') or [] %}
+        {% set ids = [ids] if ids is string else ids %}
+        {{ trigger.event.context.user_id is not none and trigger.event.context.parent_id is none and
+           trigger.event.data.service in ['turn_on', 'turn_off', 'toggle'] and
+           ('light.window_light' in ids or 'light.bedroom_lights' in ids) }}
+      {% else %}
+        {{ false }}
+      {% endif %}
+  actions:
+  - choose:
+    - conditions:
+      - condition: trigger
+        id: new_sleep
+      sequence:
+      - condition: state
+        entity_id: input_boolean.sleeping_mode
+        state: 'on'
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.bedroom_night_light_manual_hold
+    default:
+    - condition: state
+      entity_id: input_boolean.sleeping_mode
+      state: 'on'
+    - action: input_boolean.turn_on
+      target:
+        entity_id: input_boolean.bedroom_night_light_manual_hold
 - actions:
   - action: input_boolean.turn_off
     target:
@@ -494,24 +873,37 @@
       - condition: trigger
         id: sleep_on
       sequence:
+      - variables:
+          preference: "{{ states('input_boolean.bedroom_auto_on_enabled') }}"
+          first_owner: >-
+            {{ is_state('input_boolean.bedroom_sleep_override_active', 'off') and
+               is_state('input_boolean.bedroom_focus_override_active', 'off') }}
+      - condition: template
+        value_template: >-
+          {{ preference in ['on', 'off'] and
+             states('input_boolean.bedroom_sleep_override_active') in ['on', 'off'] and
+             states('input_boolean.bedroom_focus_override_active') in ['on', 'off'] and
+             states('input_boolean.bedroom_auto_on_restore_state') in ['on', 'off'] }}
       - if:
-        - condition: state
-          entity_id:
-          - input_boolean.bedroom_sleep_override_active
-          - input_boolean.bedroom_focus_override_active
-          state: 'off'
-        - condition: state
-          entity_id: input_boolean.bedroom_auto_on_enabled
-          state:
-          - 'on'
-          - 'off'
+        - condition: template
+          value_template: "{{ first_owner }}"
         then:
-        - action: "input_boolean.turn_{{ states('input_boolean.bedroom_auto_on_enabled') }}"
+        - action: "input_boolean.turn_{{ preference }}"
           target:
             entity_id: input_boolean.bedroom_auto_on_restore_state
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and
+             is_state('input_boolean.sleeping_mode', 'on') and
+             states('input_boolean.focus_mode') in ['on', 'off'] and
+             is_state('input_boolean.bedroom_auto_on_enabled', preference) and
+             (not first_owner or is_state('input_boolean.bedroom_auto_on_restore_state', preference)) }}
       - action: input_boolean.turn_on
         target:
           entity_id: input_boolean.bedroom_sleep_override_active
+      - condition: state
+        entity_id: input_boolean.bedroom_sleep_override_active
+        state: 'on'
       - if:
         - condition: state
           entity_id: input_boolean.focus_mode
@@ -526,6 +918,9 @@
       - repeat:
           count: 3
           sequence:
+          - condition: state
+            entity_id: input_boolean.automations_enabled
+            state: 'on'
           - action: light.turn_on
             data:
               brightness_pct: 1
@@ -534,6 +929,9 @@
             target:
               entity_id: light.bedroom_lights
           - delay: 00:00:01
+          - condition: state
+            entity_id: input_boolean.automations_enabled
+            state: 'on'
           - action: light.turn_on
             data:
               brightness_pct: 15
@@ -542,6 +940,9 @@
             target:
               entity_id: light.bedroom_lights
           - delay: 00:00:01
+      - condition: state
+        entity_id: input_boolean.automations_enabled
+        state: 'on'
       - action: light.turn_off
         data:
           transition: 10
@@ -551,16 +952,19 @@
       - condition: trigger
         id: sleep_off
       - condition: state
+        entity_id: input_boolean.bedroom_sleep_override_active
+        state: 'on'
+      - condition: state
         entity_id: input_boolean.focus_mode
         state: 'off'
       sequence:
-      - action: input_boolean.turn_on
-        target:
-          entity_id: input_boolean.bedroom_sleep_override_active
       - delay: '00:00:00.500'
       - repeat:
           count: 3
           sequence:
+          - condition: state
+            entity_id: input_boolean.automations_enabled
+            state: 'on'
           - action: light.turn_on
             data:
               brightness_pct: 15
@@ -571,25 +975,36 @@
             target:
               entity_id: light.bedroom_lights
           - delay: 00:00:01
+          - condition: state
+            entity_id: input_boolean.automations_enabled
+            state: 'on'
           - action: light.turn_off
             target:
               entity_id: light.bedroom_lights
           - delay: 00:00:01
+      - condition: state
+        entity_id: input_boolean.automations_enabled
+        state: 'on'
       - action: light.turn_off
         target:
           entity_id: light.bedroom_lights
-      - else:
-        - action: input_boolean.turn_off
-          target:
-            entity_id: input_boolean.bedroom_auto_on_enabled
-        if:
-        - condition: state
-          entity_id: input_boolean.bedroom_auto_on_restore_state
-          state: 'on'
-        then:
-        - action: input_boolean.turn_on
-          target:
-            entity_id: input_boolean.bedroom_auto_on_enabled
+      - variables:
+          saved: "{{ states('input_boolean.bedroom_auto_on_restore_state') }}"
+      - condition: template
+        value_template: >-
+          {{ saved in ['on', 'off'] and
+             states('input_boolean.bedroom_auto_on_enabled') in ['on', 'off'] and
+             is_state('input_boolean.automations_enabled', 'on') and
+             is_state('input_boolean.sleeping_mode', 'off') and
+             is_state('input_boolean.focus_mode', 'off') }}
+      - action: "input_boolean.turn_{{ saved }}"
+        target:
+          entity_id: input_boolean.bedroom_auto_on_enabled
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.bedroom_auto_on_enabled', saved) and
+             is_state('input_boolean.sleeping_mode', 'off') and
+             is_state('input_boolean.focus_mode', 'off') }}
       - action: input_boolean.turn_off
         target:
           entity_id: input_boolean.bedroom_sleep_override_active
@@ -610,6 +1025,9 @@
           condition: numeric_state
           entity_id: sensor.myggspray_wrlss_mtn_sensor_illuminance
         then:
+        - condition: state
+          entity_id: input_boolean.automations_enabled
+          state: 'on'
         - action: light.turn_on
           data:
             brightness_pct: "{% set lux = states('sensor.myggspray_wrlss_mtn_sensor_illuminance') | float(999) %} {% set time = now().strftime('%H:%M') %} {% set hour = now().hour %} {% if time >= '16:30' %}100{% elif hour < 7 %}5{% elif lux < 15 %}60{% elif lux < 30 %}50{% else %}40{% endif %}"
@@ -631,16 +1049,23 @@
   triggers:
   - entity_id: input_boolean.sleeping_mode
     id: sleep_on
+    from: 'off'
     to: 'on'
     trigger: state
   - entity_id: input_boolean.sleeping_mode
     id: sleep_off
+    from: 'on'
     to: 'off'
     trigger: state
   - trigger: state
     entity_id: input_boolean.focus_mode
     to: 'on'
     id: focus_takeover
+  - trigger: state
+    entity_id: input_boolean.automations_enabled
+    from: 'off'
+    to: 'on'
+    id: cancel_stale_animation
 - actions:
   - choose:
     - conditions:
@@ -649,34 +1074,69 @@
         state: 'on'
       sequence:
       - else:
+        - variables:
+            preference: "{{ states('input_boolean.bedroom_auto_on_enabled') }}"
+            first_owner: >-
+              {{ is_state('input_boolean.bedroom_sleep_override_active', 'off') and
+                 is_state('input_boolean.bedroom_focus_override_active', 'off') }}
+        - condition: template
+          value_template: >-
+            {{ preference in ['on', 'off'] and
+               states('input_boolean.bedroom_sleep_override_active') in ['on', 'off'] and
+               states('input_boolean.bedroom_focus_override_active') in ['on', 'off'] and
+               states('input_boolean.bedroom_auto_on_restore_state') in ['on', 'off'] }}
         - if:
-          - condition: state
-            entity_id:
-            - input_boolean.bedroom_sleep_override_active
-            - input_boolean.bedroom_focus_override_active
-            state: 'off'
-          - condition: state
-            entity_id: input_boolean.bedroom_auto_on_enabled
-            state:
-            - 'on'
-            - 'off'
+          - condition: template
+            value_template: "{{ first_owner }}"
           then:
-          - action: "input_boolean.turn_{{ states('input_boolean.bedroom_auto_on_enabled') }}"
+          - action: "input_boolean.turn_{{ preference }}"
             target:
               entity_id: input_boolean.bedroom_auto_on_restore_state
+        - condition: template
+          value_template: >-
+            {{ is_state('input_boolean.automations_enabled', 'on') and
+               is_state('input_boolean.focus_mode', 'on') and
+               is_state('input_boolean.sleeping_mode', 'off') and
+               is_state('input_boolean.bedroom_auto_on_enabled', preference) and
+               (not first_owner or is_state('input_boolean.bedroom_auto_on_restore_state', preference)) }}
         - action: input_boolean.turn_on
           target:
             entity_id: input_boolean.bedroom_focus_override_active
+        - condition: state
+          entity_id: input_boolean.bedroom_focus_override_active
+          state: 'on'
         - action: input_boolean.turn_off
           target:
             entity_id:
             - input_boolean.bedroom_auto_on_enabled
             - input_boolean.bedroom_sleep_override_active
+        - condition: template
+          value_template: >-
+            {{ is_state('input_boolean.automations_enabled', 'on') and
+               is_state('input_boolean.focus_mode', 'on') and
+               is_state('input_boolean.sleeping_mode', 'off') and
+               is_state('input_boolean.bedroom_focus_override_active', 'on') and
+               is_state('input_boolean.bedroom_auto_on_enabled', 'off') }}
+        - variables:
+            focus_epoch: >-
+              {{ [states.input_boolean.automations_enabled.last_changed,
+                  states.input_boolean.focus_mode.last_changed,
+                  states.input_boolean.sleeping_mode.last_changed] | map('string') | list }}
         - action: light.turn_off
           data:
             transition: 2
           target:
             entity_id: light.bedroom_lights
+        - condition: template
+          value_template: >-
+            {{ is_state('input_boolean.automations_enabled', 'on') and
+               is_state('input_boolean.focus_mode', 'on') and
+               is_state('input_boolean.sleeping_mode', 'off') and
+               is_state('input_boolean.bedroom_focus_override_active', 'on') and
+               is_state('input_boolean.bedroom_auto_on_enabled', 'off') and
+               focus_epoch == ([states.input_boolean.automations_enabled.last_changed,
+                                states.input_boolean.focus_mode.last_changed,
+                                states.input_boolean.sleeping_mode.last_changed] | map('string') | list) }}
         - action: light.turn_on
           data:
             brightness_pct: 80
@@ -704,30 +1164,45 @@
         - action: light.turn_off
           target:
             entity_id: light.desk_light
+        - condition: template
+          value_template: >-
+            {{ states('input_boolean.sleeping_mode') in ['on', 'off'] and
+               is_state('input_boolean.automations_enabled', 'on') }}
         - if:
           - condition: state
             entity_id: input_boolean.sleeping_mode
             state: 'off'
           then:
-          - else:
-            - action: input_boolean.turn_off
-              target:
-                entity_id: input_boolean.bedroom_auto_on_enabled
-            if:
-            - condition: state
-              entity_id: input_boolean.bedroom_auto_on_restore_state
-              state: 'on'
-            then:
-            - action: input_boolean.turn_on
-              target:
-                entity_id: input_boolean.bedroom_auto_on_enabled
+          - variables:
+              saved: "{{ states('input_boolean.bedroom_auto_on_restore_state') }}"
+          - condition: template
+            value_template: >-
+              {{ saved in ['on', 'off'] and
+                 states('input_boolean.bedroom_auto_on_enabled') in ['on', 'off'] and
+                 is_state('input_boolean.automations_enabled', 'on') and
+                 is_state('input_boolean.sleeping_mode', 'off') and
+                 is_state('input_boolean.focus_mode', 'off') }}
+          - action: "input_boolean.turn_{{ saved }}"
+            target:
+              entity_id: input_boolean.bedroom_auto_on_enabled
+          - condition: template
+            value_template: >-
+              {{ is_state('input_boolean.bedroom_auto_on_enabled', saved) and
+                 is_state('input_boolean.sleeping_mode', 'off') and
+                 is_state('input_boolean.focus_mode', 'off') }}
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.bedroom_focus_override_active
           else:
           - action: input_boolean.turn_on
             target:
               entity_id: input_boolean.bedroom_sleep_override_active
-        - action: input_boolean.turn_off
-          target:
-            entity_id: input_boolean.bedroom_focus_override_active
+          - condition: state
+            entity_id: input_boolean.bedroom_sleep_override_active
+            state: 'on'
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.bedroom_focus_override_active
   alias: 'Bedroom: Focus Mode Sync'
   conditions:
   - condition: state
@@ -739,11 +1214,23 @@
   mode: restart
   triggers:
   - entity_id: input_boolean.focus_mode
+    from: 'off'
+    to: 'on'
+    trigger: state
+  - entity_id: input_boolean.focus_mode
+    from: 'on'
+    to: 'off'
     trigger: state
 - alias: 'Bedroom: Recover Interrupted Overrides'
   id: '1775000000005'
   mode: restart
   triggers:
+  - trigger: homeassistant
+    event: start
+    id: loaded
+  - trigger: event
+    event_type: automation_reloaded
+    id: loaded
   - trigger: state
     entity_id:
     - automation.state_sync_sleep_mode_lighting
@@ -751,11 +1238,26 @@
     attribute: current
     to: 0
   - trigger: state
-    entity_id: input_boolean.automations_enabled
+    entity_id:
+    - automation.state_sync_sleep_mode_lighting
+    - automation.bedroom_focus_mode_sync
     from: 'off'
     to: 'on'
   - trigger: state
-    entity_id: input_boolean.bedroom_auto_on_restore_state
+    entity_id: input_boolean.automations_enabled
+    from:
+    - 'off'
+    - 'unknown'
+    - 'unavailable'
+    to: 'on'
+    id: retry
+  - trigger: state
+    entity_id:
+    - input_boolean.bedroom_auto_on_restore_state
+    - input_boolean.bedroom_auto_on_enabled
+    - input_boolean.sleeping_mode
+    - input_boolean.focus_mode
+    id: retry
     from:
     - 'unknown'
     - 'unavailable'
@@ -766,11 +1268,14 @@
   - condition: state
     entity_id: input_boolean.automations_enabled
     state: 'on'
-  - condition: state
-    entity_id:
-    - input_boolean.sleeping_mode
-    - input_boolean.focus_mode
-    state: 'off'
+  - condition: template
+    value_template: >-
+      {% set sleep = states('input_boolean.sleeping_mode') %}
+      {% set focus = states('input_boolean.focus_mode') %}
+      {{ (sleep == 'off' and focus == 'off') or
+         (trigger.id in ['loaded', 'retry'] and
+          ((sleep == 'on' and focus == 'off' and is_state('input_boolean.bedroom_sleep_override_active', 'on')) or
+           (focus == 'on' and sleep == 'off' and is_state('input_boolean.bedroom_focus_override_active', 'on')))) }}
   - condition: state
     entity_id:
     - input_boolean.bedroom_sleep_override_active
@@ -780,12 +1285,40 @@
   - condition: template
     value_template: >-
       {{ states('input_boolean.bedroom_auto_on_restore_state') in ['on', 'off'] and
+         states('input_boolean.bedroom_auto_on_enabled') in ['on', 'off'] and
          state_attr('automation.state_sync_sleep_mode_lighting', 'current') == 0 and
          state_attr('automation.bedroom_focus_mode_sync', 'current') == 0 }}
   actions:
-  - action: "input_boolean.turn_{{ states('input_boolean.bedroom_auto_on_restore_state') }}"
+  - if:
+    - condition: state
+      entity_id:
+      - input_boolean.sleeping_mode
+      - input_boolean.focus_mode
+      match: any
+      state: 'on'
+    then:
+    - action: input_boolean.turn_off
+      target:
+        entity_id: input_boolean.bedroom_auto_on_enabled
+    - stop: Preserve the active override and its saved preference
+  - variables:
+      saved: "{{ states('input_boolean.bedroom_auto_on_restore_state') }}"
+  - condition: template
+    value_template: >-
+      {{ saved in ['on', 'off'] and
+         states('input_boolean.bedroom_auto_on_enabled') in ['on', 'off'] and
+         is_state('input_boolean.automations_enabled', 'on') and
+         is_state('input_boolean.sleeping_mode', 'off') and
+         is_state('input_boolean.focus_mode', 'off') }}
+  - action: "input_boolean.turn_{{ saved }}"
     target:
       entity_id: input_boolean.bedroom_auto_on_enabled
+  - condition: template
+    value_template: >-
+      {{ is_state('input_boolean.bedroom_auto_on_enabled', saved) and
+         is_state('input_boolean.automations_enabled', 'on') and
+         is_state('input_boolean.sleeping_mode', 'off') and
+         is_state('input_boolean.focus_mode', 'off') }}
   - action: input_boolean.turn_off
     target:
       entity_id:

@@ -183,3 +183,18 @@ async def test_rejected_focus_during_sleep_does_not_turn_off_desk_light(
     assert hass.states.get("input_boolean.focus_mode").state == "off"
     assert hass.states.get("input_boolean.bedroom_focus_override_active").state == "off"
     assert hass.states.get("light.desk_light").state == "on"
+
+
+async def test_focus_desk_on_rechecks_master_after_group_off(hass, focus_mode_lighting_config, input_boolean_service_calls, light_service_calls):
+    for name, state in {"input_boolean.automations_enabled":"on", "input_boolean.sleeping_mode":"off", "input_boolean.focus_mode":"off", "input_boolean.bedroom_auto_on_restore_state":"off", "input_boolean.bedroom_sleep_override_active":"off", "input_boolean.bedroom_focus_override_active":"off", "input_boolean.bedroom_auto_on_enabled":"on", "light.bedroom_lights":"on", "light.desk_light":"off"}.items():
+        hass.states.async_set(name, state)
+    assert await async_setup_component(hass, "automation", focus_mode_lighting_config)
+    async def interrupted(call):
+        light_service_calls.append(call)
+        hass.states.async_set("input_boolean.automations_enabled", "off")
+        hass.states.async_set("light.bedroom_lights", "off", context=call.context)
+    hass.services.async_register("light", "turn_off", interrupted)
+    hass.states.async_set("input_boolean.focus_mode", "on")
+    await hass.async_block_till_done()
+    assert [call.service for call in light_service_calls] == ["turn_off"]
+    assert hass.states.is_state("light.desk_light", "off")
