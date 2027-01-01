@@ -200,6 +200,9 @@ import base64
 from yaml_sync_github import run_workflow_sync, PinnedWorkflowTransport
 
 WORKFLOW_TOKEN = "synthetic_ephemeral_token"
+# Synthetic stateless token shape only; deliberately not a valid JWT or credential.
+STATELESS_WORKFLOW_TOKEN = "ghs_123456_" + "aB-_" * 12 + "." + "cD-_" * 80 + "." + "eF-_" * 48
+assert len(STATELESS_WORKFLOW_TOKEN) > 512
 ACTION_PRIVATE_URL = "https://github.com/synthetic/private.git"
 
 
@@ -224,25 +227,39 @@ def workflow_runner(case):
 
 
 @pytest.mark.parametrize("apply", [False, True])
-def test_private_workflow_end_to_end_with_anonymous_public_data(case, apply):
+@pytest.mark.parametrize("token", [WORKFLOW_TOKEN, STATELESS_WORKFLOW_TOKEN], ids=["legacy", "stateless"])
+def test_private_workflow_end_to_end_with_anonymous_public_data(case, apply, token):
     env = workflow_environment(case, apply=apply)
+    env["HA_SYNC_PRIVATE_TOKEN"] = token
     result = run_workflow_sync(environment=env, runner=workflow_runner(case))
     assert result.already_synchronized is apply
     assert git(case.private_remote,"rev-parse",MAIN) == (case.pri_head if apply else case.pri_base)
     assert len(case.irun.pushes) == int(apply) and not case.prun.pushes
     assert any("fetch" in args for args,_ in case.prun.calls)
     assert not any("checkout" in args for args,_ in case.prun.calls)
-    encoded = base64.b64encode(("x-access-token:"+WORKFLOW_TOKEN).encode()).decode()
+    encoded = base64.b64encode(("x-access-token:"+token).encode()).decode()
     for args, kwargs in case.prun.calls:
-        assert WORKFLOW_TOKEN not in str(args) and encoded not in str(kwargs["env"])
+        assert token not in str(args) and token not in str(kwargs["env"]) and encoded not in str(kwargs["env"])
         assert "GIT_CONFIG_COUNT" not in kwargs["env"]
     for args,kwargs in case.irun.calls:
-        assert WORKFLOW_TOKEN not in str(args) and encoded not in str(args)
+        assert token not in str(args) and encoded not in str(args) and token not in str(kwargs["env"])
         if any(cmd in args for cmd in ("ls-remote","fetch","push")):
             assert kwargs["env"]["GIT_CONFIG_KEY_0"] == f"http.{ACTION_PRIVATE_URL}.extraHeader"
             assert kwargs["env"]["GIT_CONFIG_VALUE_0"] == "Authorization: Basic "+encoded
         else:
-            assert "GIT_CONFIG_COUNT" not in kwargs["env"]
+            assert "GIT_CONFIG_COUNT" not in kwargs["env"] and encoded not in str(kwargs["env"])
+
+
+@pytest.mark.parametrize("token", ["", "a"*7, "a"*4097, "syn thetic", "synthetic\n", "synthetic\t",
+                                   "synthetic\x00", "synthetic:token", "synthetic\u00e9"],
+                         ids=["empty", "short", "over-cap", "space", "newline", "tab", "control", "colon", "non-ascii"])
+def test_workflow_rejects_invalid_token_without_remote_or_detail(case, token):
+    env = workflow_environment(case)
+    env["HA_SYNC_PRIVATE_TOKEN"] = token
+    with pytest.raises(ProofError) as error:
+        run_workflow_sync(environment=env, runner=workflow_runner(case))
+    assert str(error.value) == "Invalid ephemeral private workflow authentication"
+    assert not case.irun.calls and not case.prun.calls
 
 
 @pytest.mark.parametrize("field,value",[("GITHUB_REF","refs/heads/feature/synthetic"),("GITHUB_EVENT_NAME","pull_request"),
