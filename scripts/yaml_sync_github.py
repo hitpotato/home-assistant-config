@@ -58,7 +58,7 @@ def _owner(path: Path, *, directory: bool) -> None:
         raise ProofError("Unsafe local Git repository metadata")
 
 
-def _verify_layout(repo: Path) -> None:
+def _verify_layout(repo: Path, *, allow_inactive_worktree_config: bool = False) -> Path:
     try:
         if not isinstance(repo, Path) or not repo.is_absolute() or repo.resolve(strict=True) != repo:
             raise ProofError("Explicit canonical local repository path required")
@@ -68,11 +68,19 @@ def _verify_layout(repo: Path) -> None:
         _owner(git_dir / "config", directory=False)
         for name in ("commondir", "config.worktree", "shallow", "info/grafts", "objects/info/alternates", "objects/info/http-alternates"):
             if _exists(git_dir / name):
+                if name == "config.worktree" and allow_inactive_worktree_config and git_dir != repo:
+                    # Full actions/checkout leaves this inactive metadata after
+                    # disabling sparse checkout and unsetting worktreeConfig.
+                    # Do not read or delete it; verify() rejects every active
+                    # extensions.* setting before any remote operation.
+                    _owner(git_dir / name, directory=False)
+                    continue
                 raise ProofError("Use a complete reviewed Git clone, not a linked/shallow/alternate checkout")
         for name in ("objects", "info", "objects/info"):
             path = git_dir / name
             if _exists(path):
                 _owner(path, directory=True)
+        return git_dir
     except (OSError, RuntimeError):
         raise ProofError("Cannot verify local Git repository layout") from None
 
@@ -150,7 +158,18 @@ class GitOrigin:
         return result.stdout
 
     def verify(self) -> None:
-        _verify_layout(self.repo)
+        git_dir = _verify_layout(self.repo, allow_inactive_worktree_config=self._workflow and self.private)
+        if self._workflow:
+            # Inspect only this reviewed clone config, without expanding include
+            # directives or reading their targets. No values are returned.
+            result = self._call("config", "--file", str(git_dir / "config"), "--no-includes",
+                                "--name-only", "--get-regexp", r"^(include\.|includeif\.|extensions\.)")
+            names = self._stdout(result, (0, 1))
+            if result.returncode != 1 or names:
+                raise ProofError("Unexpected Git include or repository extension configuration")
+            if _exists(git_dir / "config.worktree"):
+                if self._stdout(self._call("rev-parse", "--is-bare-repository")) != b"false\n":
+                    raise ProofError("Use a complete reviewed Git clone, not a linked/shallow/alternate checkout")
         risky = _RISKY_CONFIG[:-1] + r"|credential\.)" if self._workflow else _RISKY_CONFIG
         result = self._call("config", "--name-only", "--get-regexp", risky)
         names = self._stdout(result, (0, 1))
