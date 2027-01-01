@@ -143,7 +143,8 @@ def late_night_dim_light_config(
 ) -> dict[str, Any]:
     """Extract the tracked late-night dim light automation by id."""
     automation = find_automation_by_id(automations_yaml, "1773030487845")
-    return {"automation": [automation]}
+    observer = find_automation_by_id(automations_yaml, "1775000000006")
+    return {"automation": [automation, observer]}
 
 
 @pytest.fixture

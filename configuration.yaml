@@ -25,13 +25,39 @@ input_boolean:
 
   bedroom_auto_on_enabled:
     name: Bedroom Auto-On Enabled
-    initial: true
+  bedroom_vacancy_pending:
+    name: Bedroom Vacancy Pending
+    initial: false
+  # Restores the manual Sleep-session preference after HA restarts.
+  bedroom_night_light_manual_hold:
+    name: Bedroom Night Light Manual Hold
 timer:
   bedroom_occupancy_hold:
-    duration: "00:50:00"
+    duration: "01:30:00"
+
+input_text:
+  pm25_notified_episode:
+    initial: ""
+  co2_notified_episode:
+    initial: ""
 
 template:
   - binary_sensor:
+      # last_changed identifies an uninterrupted, enabled high reading.
+      - name: "PM25 Alert Active"
+        state: >
+          {{ is_state('input_boolean.automations_enabled', 'on') and
+             states('sensor.alpstuga_air_quality_monitor_pm2_5') | float(0) > 40 }}
+      - name: "CO2 Alert Active"
+        state: >
+          {{ is_state('input_boolean.automations_enabled', 'on') and
+             states('sensor.alpstuga_air_quality_monitor_carbon_dioxide') | float(0) > 1000 }}
+      # Changes only when door/lux validity changes, not normal readings.
+      - name: "Bedroom Door Lux Valid"
+        unique_id: bedroom_door_lux_valid
+        state: >-
+          {{ states('binary_sensor.myggbett_door_window_sensor_door') in ['on', 'off'] and
+             is_number(states('sensor.myggspray_wrlss_mtn_sensor_illuminance')) }}
       # Immediate activity signal used for fast reactions such as auto-on logic.
       - name: "Bedroom Activity"
         unique_id: bedroom_activity_signal
@@ -45,6 +71,6 @@ template:
         device_class: occupancy
         state: >
           {{ is_state('binary_sensor.bedroom_activity', 'on')
-             or states('media_player.sony_tv') not in ['off', 'unavailable', 'idle']
+             or is_state('media_player.bedroom_sony_tv_remote', 'on')
              or is_state('switch.grillplats_plug', 'on')
              or is_state('timer.bedroom_occupancy_hold', 'active') }}
