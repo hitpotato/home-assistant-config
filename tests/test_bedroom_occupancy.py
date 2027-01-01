@@ -651,3 +651,219 @@ async def test_vacancy_interruption_during_service_reaches_safe_completion(
     assert len(light_service_calls) == (2 if interruption == "light_service" else 1)
     assert hass.states.is_state(auto, "on")
     assert hass.states.is_state(pending, "off")
+
+
+@pytest.mark.freeze_time("2026-05-05 18:30:00-07:00")
+@pytest.mark.parametrize("case", [
+    "changed_reload", "unchanged_reload", "self_reenable",
+    "missed_room_edge", "raw_outage", "no_pending",
+])
+async def test_f05_rearm_after_actual_reattachment(
+    hass, automations_yaml, input_boolean_service_calls, light_service_calls,
+    freezer, case,
+):
+    """Use real reload and automation enable/disable; preserve the real vacancy latch."""
+    from copy import deepcopy
+    from unittest.mock import patch
+
+    room = "binary_sensor.bedroom_occupancy"
+    motion = "binary_sensor.myggspray_wrlss_mtn_sensor_occupancy"
+    pending = "input_boolean.bedroom_vacancy_pending"
+    auto = "input_boolean.bedroom_auto_on_enabled"
+    automation = "automation.bedroom_safe_auto_off_when_vacant"
+    rule = next(a for a in automations_yaml if a["id"] == "1773026091419")
+    config = {"automation": [rule]}
+    for entity, value in {
+        "input_boolean.automations_enabled": "on",
+        "input_boolean.focus_mode": "off",
+        "input_boolean.sleeping_mode": "off",
+        "input_boolean.bedroom_sleep_override_active": "off",
+        "input_boolean.bedroom_focus_override_active": "off",
+        "input_boolean.bedroom_night_light_manual_hold": "off",
+        "media_player.bedroom_sony_tv_remote": "off",
+        "switch.grillplats_plug": "off",
+        "timer.bedroom_occupancy_hold": "idle",
+        room: "off" if case == "no_pending" else "on",
+        motion: "off",
+        pending: "off",
+        auto: "off",
+        "light.bedroom_lights": "on",
+    }.items():
+        hass.states.async_set(entity, value)
+    assert await async_setup_component(hass, "automation", config)
+    await hass.async_block_till_done()
+    epoch = dt_util.utcnow()
+
+    async def drain():
+        for _ in range(40):
+            await asyncio.sleep(0)
+
+    async def at(second):
+        freezer.move_to(epoch + timedelta(seconds=second))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await drain()
+
+    if case != "no_pending":
+        await at(1)
+        hass.states.async_set(room, "off")
+        await drain()
+        assert hass.states.is_state(pending, "on")
+    await at(20)
+    if case in ("self_reenable", "missed_room_edge"):
+        await hass.services.async_call(
+            "automation", "turn_off", {"entity_id": automation}, blocking=True
+        )
+        await drain()
+        if case == "missed_room_edge":
+            await at(25)
+            hass.states.async_set(room, "on")
+            await drain()
+            await at(27)
+            hass.states.async_set(room, "off")
+            await drain()
+        await at(30)
+        await hass.services.async_call(
+            "automation", "turn_on", {"entity_id": automation}, blocking=True
+        )
+    else:
+        replacement = deepcopy(config)
+        if case != "unchanged_reload":
+            replacement["automation"][0]["description"] = "Actual F05 replacement"
+        with patch("homeassistant.config.async_hass_config_yaml", return_value=replacement):
+            await hass.services.async_call("automation", "reload", blocking=True)
+    await drain()
+    if case == "raw_outage":
+        await at(40)
+        hass.states.async_set(motion, "unavailable")
+        await drain()
+        await at(50)
+        hass.states.async_set(motion, "off")
+        await drain()
+    if case in ("missed_room_edge", "no_pending"):
+        await at(150)
+        assert hass.states.is_state(pending, "off")
+        assert hass.states.is_state(auto, "off")
+        assert not light_service_calls
+        return
+    deadline = {"unchanged_reload": 61, "changed_reload": 80,
+                "self_reenable": 90, "raw_outage": 110}[case]
+    await at(deadline - 1)
+    assert not light_service_calls
+    await at(deadline + 1)
+    await drain()
+    assert [call.service for call in light_service_calls] == ["turn_off"]
+    assert hass.states.is_state(auto, "on")
+    assert hass.states.is_state(pending, "off")
+    await at(deadline + 100)
+    assert [call.service for call in light_service_calls] == ["turn_off"]
+
+
+@pytest.mark.freeze_time("2026-05-05 18:30:00-07:00")
+@pytest.mark.parametrize("case", [
+    "failed_still_on", "failed_member_unknown", "failed_actual_off",
+    "delayed_off", "failed_then_motion_unknown", "mode_changed",
+    "mode_changed_after_service",
+])
+async def test_f05_service_failure_does_not_strand_preference_or_retry_blindly(
+    hass, automations_yaml, input_boolean_service_calls, light_service_calls,
+    caplog, freezer, case,
+):
+    """A real HA script handles transport exceptions and verifies reported off state."""
+    from homeassistant.exceptions import HomeAssistantError
+
+    room = "binary_sensor.bedroom_occupancy"
+    motion = "binary_sensor.myggspray_wrlss_mtn_sensor_occupancy"
+    pending = "input_boolean.bedroom_vacancy_pending"
+    auto = "input_boolean.bedroom_auto_on_enabled"
+    group = "light.bedroom_lights"
+    bed = "light.bed_light"
+    desk = "light.desk_light"
+    members = {"entity_id": [bed, desk]}
+    rule = next(a for a in automations_yaml if a["id"] == "1773026091419")
+    for entity, value in {
+        "input_boolean.automations_enabled": "on",
+        "input_boolean.focus_mode": "off",
+        "input_boolean.sleeping_mode": "off",
+        "input_boolean.bedroom_sleep_override_active": "off",
+        "input_boolean.bedroom_focus_override_active": "off",
+        "input_boolean.bedroom_night_light_manual_hold": "off",
+        "media_player.bedroom_sony_tv_remote": "off",
+        "switch.grillplats_plug": "off",
+        "timer.bedroom_occupancy_hold": "idle",
+        room: "on", motion: "off", pending: "off", auto: "off",
+        bed: "on", desk: "on",
+    }.items():
+        hass.states.async_set(entity, value)
+    hass.states.async_set(group, "on", members)
+
+    async def physical_off(call):
+        light_service_calls.append(call)
+        if case == "failed_actual_off":
+            for entity in (bed, desk):
+                hass.states.async_set(entity, "off")
+            hass.states.async_set(group, "off", members)
+        elif case == "failed_member_unknown":
+            hass.states.async_set(bed, "unavailable")
+            hass.states.async_set(desk, "off")
+            hass.states.async_set(group, "off", members)
+        elif case == "failed_then_motion_unknown":
+            hass.states.async_set(motion, "unavailable")
+        elif case == "mode_changed":
+            hass.states.async_set("input_boolean.focus_mode", "on")
+        elif case in ("delayed_off", "mode_changed_after_service"):
+            return
+        raise HomeAssistantError("simulated Matter group-off transport error")
+
+    hass.services.async_register("light", "turn_off", physical_off)
+    assert await async_setup_component(hass, "automation", {"automation": [rule]})
+    await hass.async_block_till_done()
+    epoch = dt_util.utcnow()
+
+    async def drain():
+        for _ in range(50):
+            await asyncio.sleep(0)
+
+    async def at(second):
+        freezer.move_to(epoch + timedelta(seconds=second))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await drain()
+
+    await at(1)
+    hass.states.async_set(room, "off")
+    await drain()
+    assert hass.states.is_state(pending, "on")
+    await at(62)
+    assert [call.service for call in light_service_calls] == ["turn_off"]
+    if case == "failed_then_motion_unknown":
+        assert hass.states.is_state(auto, "off")
+        assert hass.states.is_state(pending, "on")
+        # A fresh occupancy edge ends the episode, not a blind retry.
+        await at(63)
+        hass.states.async_set(room, "on")
+        await drain()
+        await at(130)
+        assert hass.states.is_state(pending, "off")
+        assert len(light_service_calls) == 1
+        return
+    if case == "mode_changed":
+        assert hass.states.is_state(auto, "off")
+    else:
+        assert hass.states.is_state(auto, "on")
+    if case == "delayed_off":
+        await at(64)
+        for entity in (bed, desk):
+            hass.states.async_set(entity, "off")
+        hass.states.async_set(group, "off", members)
+        await drain()
+    elif case == "mode_changed_after_service":
+        await at(64)
+        hass.states.async_set("input_boolean.focus_mode", "on")
+        await drain()
+    await at(70)
+    assert hass.states.is_state(pending, "off")
+    if case in ("failed_still_on", "failed_member_unknown"):
+        assert "light shutdown was not confirmed" in caplog.text
+    elif case in ("failed_actual_off", "delayed_off", "mode_changed_after_service"):
+        assert "light shutdown was not confirmed" not in caplog.text
+    await at(160)
+    assert len(light_service_calls) == 1
