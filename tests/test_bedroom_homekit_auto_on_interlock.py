@@ -133,11 +133,13 @@ async def test_pending_homekit_off_preserves_proven_direct_user_group_on(hass, c
     assert hass.states.is_state(AUTO, "on")
 
 
-async def test_ordinary_1630_schedule_remains_enabled(hass, combined_room):
+async def test_1630_no_longer_restarts_auto_on_manager_without_ownership(hass, combined_room):
     light_calls, _, tick = combined_room
     assert hass.states.get(F09).attributes["current"] == 0
     await tick(2.1)
-    assert [call.service for call in light_calls] == ["turn_on"]
+    # The schedule is now owned by the separate adaptive session controller.
+    # Merely finding an already-lit group does not authorize a brightness change.
+    assert light_calls == []
 
 
 async def test_hold_timer_started_before_homekit_off_rechecks_before_relighting(hass, combined_room):

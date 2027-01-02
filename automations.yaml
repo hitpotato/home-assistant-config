@@ -116,29 +116,6 @@
   - choose:
     - conditions:
       - condition: trigger
-        id: schedule_update
-      - condition: template
-        value_template: "{{ expand('light.bedroom_lights')\n   | selectattr('state',\
-          \ 'eq', 'on') | list | count > 0 }}\n"
-      sequence:
-      # Recheck manual-off intent immediately before an automatic light command.
-      - condition: template
-        value_template: >-
-          {{ is_state('input_boolean.bedroom_auto_on_enabled', 'on') and
-             state_attr('automation.bedroom_manual_lights_off_disables_auto_on', 'current') | int(0) == 0 }}
-      - action: light.turn_on
-        data:
-          brightness_pct: '{% set lux = states(''sensor.myggspray_wrlss_mtn_sensor_illuminance'')
-            | float(999) %} {% set time = now().strftime(''%H:%M'') %} {% set hour
-            = now().hour %} {% if time >= ''16:30'' %}100{% elif hour < 7 %}5{% elif
-            lux < 15 %}60{% elif lux < 30 %}50{% else %}40{% endif %}'
-          color_temp_kelvin: '{% set hour = now().hour %} {% if hour >= 20 or hour
-            < 7 %}3500{% elif hour >= 16 %}3700{% else %}4000{% endif %}'
-          transition: 10
-        target:
-          entity_id: light.bedroom_lights
-    - conditions:
-      - condition: trigger
         id: motion_trigger
       - condition: template
         value_template: "{{ expand('light.bedroom_lights')\n   | selectattr('state',\
@@ -152,14 +129,36 @@
         value_template: >-
           {{ is_state('input_boolean.bedroom_auto_on_enabled', 'on') and
              state_attr('automation.bedroom_manual_lights_off_disables_auto_on', 'current') | int(0) == 0 }}
-      - action: light.turn_on
-        data:
+      - variables:
           brightness_pct: '{% set lux = states(''sensor.myggspray_wrlss_mtn_sensor_illuminance'')
             | float(999) %} {% set time = now().strftime(''%H:%M'') %} {% set hour
             = now().hour %} {% if time >= ''16:30'' %}100{% elif hour < 7 %}5{% elif
-            lux < 15 %}60{% elif lux < 30 %}50{% else %}40{% endif %}'
+            lux < 15 %}85{% elif lux < 30 %}70{% else %}50{% endif %}'
           color_temp_kelvin: '{% set hour = now().hour %} {% if hour >= 20 or hour
             < 7 %}3500{% elif hour >= 16 %}3700{% else %}4000{% endif %}'
+      # Start ownership observation before the potentially blocking Matter call.
+      - if:
+        - condition: template
+          value_template: >-
+            {% set members = state_attr('light.bedroom_lights', 'entity_id') or [] %}
+            {{ is_state('light.bedroom_lights', 'off') and members | count > 0 and
+               expand(members) | selectattr('state', 'eq', 'off') | list | count == members | count and
+               brightness_pct | int(100) < 100 }}
+        then:
+        - event: bedroom_auto_brightness_session_started
+          event_data:
+            source: "{{ this.entity_id }}"
+            members: "{{ state_attr('light.bedroom_lights', 'entity_id') | list }}"
+            brightness_pct: "{{ brightness_pct | int }}"
+            color_temp_kelvin: "{{ color_temp_kelvin | int }}"
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.bedroom_auto_on_enabled', 'on') and
+             state_attr('automation.bedroom_manual_lights_off_disables_auto_on', 'current') | int(0) == 0 }}
+      - action: light.turn_on
+        data:
+          brightness_pct: "{{ brightness_pct | int }}"
+          color_temp_kelvin: "{{ color_temp_kelvin | int }}"
           transition: 1
         target:
           entity_id: light.bedroom_lights
@@ -178,10 +177,29 @@
           door_brightness_pct: >-
             {% set lux = states('sensor.myggspray_wrlss_mtn_sensor_illuminance') | float(999) %}
             {% set hour = now().hour %}
-            {% if now().strftime('%H:%M') >= '16:30' %}100{% elif hour < 7 %}5{% elif lux < 15 %}60{% elif lux < 30 %}50{% else %}40{% endif %}
+            {% if now().strftime('%H:%M') >= '16:30' %}100{% elif hour < 7 %}5{% elif lux < 15 %}85{% elif lux < 30 %}70{% else %}50{% endif %}
           door_color_temp: >-
             {% set hour = now().hour %}
             {% if hour >= 20 or hour < 7 %}3500{% elif hour >= 16 %}3700{% else %}4000{% endif %}
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.bedroom_auto_on_enabled', 'on') and
+             state_attr('automation.bedroom_manual_lights_off_disables_auto_on', 'current') | int(0) == 0 }}
+      # Start ownership observation before the potentially blocking Matter call.
+      - if:
+        - condition: template
+          value_template: >-
+            {% set members = state_attr('light.bedroom_lights', 'entity_id') or [] %}
+            {{ is_state('light.bedroom_lights', 'off') and members | count > 0 and
+               expand(members) | selectattr('state', 'eq', 'off') | list | count == members | count and
+               door_brightness_pct | int(100) < 100 }}
+        then:
+        - event: bedroom_auto_brightness_session_started
+          event_data:
+            source: "{{ this.entity_id }}"
+            members: "{{ state_attr('light.bedroom_lights', 'entity_id') | list }}"
+            brightness_pct: "{{ door_brightness_pct | int }}"
+            color_temp_kelvin: "{{ door_color_temp | int }}"
       - condition: template
         value_template: >-
           {{ is_state('input_boolean.bedroom_auto_on_enabled', 'on') and
@@ -294,7 +312,7 @@
           brightness_pct: '{% set lux = states(''sensor.myggspray_wrlss_mtn_sensor_illuminance'')
             | float(999) %} {% set time = now().strftime(''%H:%M'') %} {% set hour
             = now().hour %} {% if time >= ''16:30'' %}100{% elif hour < 7 %}5{% elif
-            lux < 15 %}60{% elif lux < 30 %}50{% else %}40{% endif %}'
+            lux < 15 %}85{% elif lux < 30 %}70{% else %}50{% endif %}'
           color_temp_kelvin: '{% set hour = now().hour %} {% if hour >= 20 or hour
             < 7 %}3500{% elif hour >= 16 %}3700{% else %}4000{% endif %}'
           transition: 1
@@ -332,13 +350,15 @@
   # relight must not cancel its intent observer before device feedback arrives.
   - condition: template
     value_template: >-
-      {{ trigger.id not in ['motion_trigger', 'door_open', 'schedule_update'] or
+      {{ trigger.id not in ['motion_trigger', 'door_open'] or
          state_attr('automation.bedroom_manual_lights_off_disables_auto_on', 'current') | int(0) == 0 }}
   - condition: template
     value_template: >-
       {% set active = this.attributes.current | int(0) > 0 %}
       {% if trigger.id == 'manual_on' %}
-        {{ trigger.to_state.context.id != this.context.id and
+        {% set automatic_sources = expand(['automation.bedroom_occupancy_hold_timer',
+             'automation.state_sync_sleep_mode_lighting']) | map(attribute='context') | map(attribute='id') | list %}
+        {{ trigger.to_state.context.id not in ([this.context.id] + automatic_sources) and
            (not active or (trigger.to_state.context.user_id is not none and
                            trigger.to_state.context.parent_id is none)) }}
       {% elif trigger.id == 'manual_takeover' %}
@@ -415,9 +435,449 @@
     event_data:
       domain: light
     id: manual_takeover
-  - at: '16:30:00'
-    id: schedule_update
-    trigger: time
+- alias: 'Bedroom: Adaptive Brightness Session'
+  id: '1775000000007'
+  description: One cloud boost and safe 16:30 adjustment for a witnessed automatically lit room; ephemeral ownership, no automatic dimming.
+  mode: restart
+  triggers:
+  - trigger: event
+    event_type: bedroom_auto_brightness_session_started
+    id: started
+  - trigger: event
+    event_type: call_service
+    event_data:
+      domain: light
+    id: light_service
+  - trigger: event
+    event_type: homekit_state_change
+    id: homekit_intent
+  - trigger: state
+    entity_id:
+    - light.window_light
+    - light.desk_light
+    - light.bed_light
+    - light.tv_light
+    - light.bedroom_lights
+    id: member_feedback
+  - trigger: state
+    entity_id:
+    - input_boolean.automations_enabled
+    - input_boolean.bedroom_auto_on_enabled
+    - input_boolean.sleeping_mode
+    - input_boolean.focus_mode
+    - input_boolean.bedroom_sleep_override_active
+    - input_boolean.bedroom_focus_override_active
+    id: control_changed
+  - trigger: state
+    entity_id: binary_sensor.bedroom_occupancy
+    from: 'on'
+    id: vacancy
+  - trigger: template
+    value_template: >-
+      {{ not is_number(states('sensor.myggspray_wrlss_mtn_sensor_illuminance')) or
+         states('sensor.myggspray_wrlss_mtn_sensor_illuminance') | float(-1) < 0 }}
+    id: lux_invalid
+  conditions:
+  - condition: state
+    entity_id: input_boolean.automations_enabled
+    state: 'on'
+  - condition: template
+    value_template: >-
+      {% set sources = ['automation.bedroom_auto_on_manager', 'automation.bedroom_occupancy_hold_timer',
+                        'automation.state_sync_sleep_mode_lighting'] %}
+      {% set active = this.attributes.current | int(0) > 0 %}
+      {% if trigger.id == 'started' %}
+        {% set data = trigger.event.data %}
+        {% set source = data.get('source') %}
+        {% set members = data.get('members') or [] %}
+        {{ source in sources and states[source] is not none and
+           trigger.event.context.id == states[source].context.id and
+           members | count > 0 and
+           members | sort == (state_attr('light.bedroom_lights', 'entity_id') or []) | sort and
+           data.get('brightness_pct') | int(100) in [5, 50, 70, 85] and
+           data.get('color_temp_kelvin') | int(0) in [3500, 3700, 4000] and
+           as_timestamp(now()) - as_timestamp(trigger.event.time_fired) <= 5 and
+           as_timestamp(trigger.event.time_fired) - as_timestamp(this.attributes.last_triggered, 0) >= 0.15 }}
+      {% elif trigger.id == 'light_service' %}
+        {% set event = trigger.event %}
+        {% set source_ids = expand(sources) | map(attribute='context') | map(attribute='id') | list %}
+        {% if event.data.service not in ['turn_on', 'turn_off', 'toggle'] or
+               (active and event.context.id == this.context.id) or
+               (active and event.data.service == 'turn_on' and event.context.id == this.context.parent_id) or
+               (not active and event.context.id in source_ids) %}
+          {{ false }}
+        {% else %}
+          {% set data = trigger.event.data.service_data %}
+          {% set ids = data.get('entity_id') or [] %}
+          {% set ids = [ids] if ids is string else ids %}
+          {% set devices = data.get('device_id') or [] %}
+          {% set devices = [devices] if devices is string else devices %}
+          {% set areas = data.get('area_id') or [] %}
+          {% set areas = [areas] if areas is string else areas %}
+          {% set floors = data.get('floor_id') or [] %}
+          {% set floors = [floors] if floors is string else floors %}
+          {% set tags = data.get('label_id') or [] %}
+          {% set tags = [tags] if tags is string else tags %}
+          {% set affected = (state_attr('light.bedroom_lights', 'entity_id') or []) | list + ['light.bedroom_lights'] %}
+          {% set expanded = expand(ids) | map(attribute='entity_id') | list %}
+          {% set hit = namespace(value=('all' in ids or
+                 (affected | select('in', ids) | list | count > 0) or
+                 (affected | select('in', expanded) | list | count > 0))) %}
+          {% for entity in affected %}
+            {% set dev = device_id(entity) %}
+            {% set area = area_id(entity) %}
+            {% set floor = floor_id(entity) %}
+            {% set entity_tags = labels(entity) | list %}
+            {% if dev %}{% set entity_tags = entity_tags + (labels(dev) | list) %}{% endif %}
+            {% if area %}{% set entity_tags = entity_tags + (labels(area) | list) %}{% endif %}
+            {% if (dev and dev in devices) or (area and area in areas) or (floor and floor in floors) or
+                  (entity_tags | select('in', tags) | list | count > 0) %}
+              {% set hit.value = true %}
+            {% endif %}
+          {% endfor %}
+          {{ hit.value }}
+        {% endif %}
+      {% elif trigger.id == 'homekit_intent' %}
+        {{ trigger.event.data.get('entity_id') in
+           ((state_attr('light.bedroom_lights', 'entity_id') or []) | list + ['light.bedroom_lights']) }}
+      {% elif trigger.id == 'member_feedback' %}
+        {% set state = trigger.to_state %}
+        {{ active and (state is none or state.state not in ['on', 'off'] or
+            (trigger.from_state is not none and trigger.from_state.state == 'on' and state.state != 'on') or
+            (trigger.entity_id == 'light.bedroom_lights' and trigger.from_state is not none and
+             trigger.from_state.attributes.get('entity_id') != state.attributes.get('entity_id')) or
+            (state.context.id not in [this.context.id, this.context.parent_id] and
+             (state.context.user_id is not none or state.context.parent_id is not none))) }}
+      {% elif trigger.id == 'control_changed' %}
+        {{ active and (trigger.from_state is none or trigger.to_state is none or
+           trigger.from_state.state != trigger.to_state.state) }}
+      {% else %}
+        {{ active }}
+      {% endif %}
+  actions:
+  # A cancellation trigger deliberately restarts and ends the current run;
+  # no helper is restored or rearmed by HA start/reload.
+  - condition: trigger
+    id: started
+  - variables:
+      members: "{{ trigger.event.data.members | list | sort }}"
+      initial_pct: "{{ trigger.event.data.brightness_pct | int }}"
+      initial_cct: "{{ trigger.event.data.color_temp_kelvin | int }}"
+      requested_at: "{{ trigger.event.time_fired | string }}"
+      source_owner: "{{ trigger.event.context.id }}"
+      lux_sensor: sensor.myggspray_wrlss_mtn_sensor_illuminance
+      enabled:
+      - input_boolean.automations_enabled
+      - input_boolean.bedroom_auto_on_enabled
+      disabled:
+      - input_boolean.sleeping_mode
+      - input_boolean.focus_mode
+      - input_boolean.bedroom_sleep_override_active
+      - input_boolean.bedroom_focus_override_active
+      control_epoch: >-
+        {{ expand(enabled + disabled) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list }}
+  - condition: template
+    value_template: >-
+      {{ expand(enabled) | selectattr('state', 'eq', 'on') | list | count == enabled | count and
+         expand(disabled) | selectattr('state', 'eq', 'off') | list | count == disabled | count }}
+  - delay: '00:00:02'
+  - wait_template: >-
+      {% set ns = namespace(count=0) %}
+      {% for light in expand(members) %}
+        {% if light.state == 'on' and
+              (light.context.id == source_owner or
+               (light.context.user_id is none and light.context.parent_id is none)) and
+              light.last_changed >= as_datetime(requested_at) and
+              ((light.attributes.get('brightness') | float(-999)) - (initial_pct | float * 255 / 100)) | abs <= 3 and
+              ((light.attributes.get('color_temp_kelvin') | float(-999)) - (initial_cct | float)) | abs <= 50 and
+              light.attributes.get('color_mode') in [none, 'color_temp'] %}
+          {% set ns.count = ns.count + 1 %}
+        {% endif %}
+      {% endfor %}
+      {{ ns.count == members | count and is_state('light.bedroom_lights', 'on') }}
+    timeout: '00:00:03'
+    continue_on_timeout: true
+  - condition: template
+    value_template: >-
+      {% set ns = namespace(count=0) %}
+      {% for light in expand(members) %}
+        {% if light.state == 'on' and
+              (light.context.id == source_owner or
+               (light.context.user_id is none and light.context.parent_id is none)) and
+              light.last_changed >= as_datetime(requested_at) and
+              ((light.attributes.get('brightness') | float(-999)) - (initial_pct | float * 255 / 100)) | abs <= 3 and
+              ((light.attributes.get('color_temp_kelvin') | float(-999)) - (initial_cct | float)) | abs <= 50 and
+              light.attributes.get('color_mode') in [none, 'color_temp'] %}
+          {% set ns.count = ns.count + 1 %}
+        {% endif %}
+      {% endfor %}
+      {{ ns.count == members | count and is_state('light.bedroom_lights', 'on') }}
+  - variables:
+      confirmed_at: "{{ now() | string }}"
+      member_epoch: >-
+        {{ expand(members) | sort(attribute='entity_id') | map(attribute='last_updated') | map('string') | list }}
+      member_on_epoch: >-
+        {{ expand(members) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list }}
+  # Let the actual bulbs and room sensor settle; use only a fresh post-ON
+  # numeric lux report for detecting subsequent drops, not the pre-ON value.
+  - delay: '00:00:30'
+  - condition: template
+    value_template: >-
+      {{ is_state('light.bedroom_lights', 'on') and
+      (state_attr('light.bedroom_lights', 'entity_id') or []) | sort == members | sort and
+      expand(members) | selectattr('state', 'eq', 'on') | list | count == members | count and
+      member_epoch == (expand(members) | sort(attribute='entity_id') | map(attribute='last_updated') | map('string') | list) and
+      expand(enabled) | selectattr('state', 'eq', 'on') | list | count == enabled | count and
+      expand(disabled) | selectattr('state', 'eq', 'off') | list | count == disabled | count and
+      control_epoch == (expand(enabled + disabled) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list) and
+      is_number(states(lux_sensor)) and states(lux_sensor) | float(-1) >= 0 }}
+  - if:
+    - condition: template
+      value_template: >-
+        {{ states[lux_sensor].last_reported < as_datetime(confirmed_at) }}
+    then:
+    - wait_template: >-
+        {{ states[lux_sensor].last_reported >= as_datetime(confirmed_at) }}
+      timeout: '00:00:30'
+      continue_on_timeout: true
+  - condition: template
+    value_template: >-
+      {{ is_state('light.bedroom_lights', 'on') and
+      (state_attr('light.bedroom_lights', 'entity_id') or []) | sort == members | sort and
+      expand(members) | selectattr('state', 'eq', 'on') | list | count == members | count and
+      member_epoch == (expand(members) | sort(attribute='entity_id') | map(attribute='last_updated') | map('string') | list) and
+      expand(enabled) | selectattr('state', 'eq', 'on') | list | count == enabled | count and
+      expand(disabled) | selectattr('state', 'eq', 'off') | list | count == disabled | count and
+      control_epoch == (expand(enabled + disabled) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list) and
+      is_number(states(lux_sensor)) and states(lux_sensor) | float(-1) >= 0 }}
+  # Door-only entry may still own its original three-minute cleanup.
+  # Wait for actual occupancy and an idle manager; never interfere with it.
+  - if:
+    - condition: template
+      value_template: >-
+        {{ not is_state('binary_sensor.bedroom_occupancy', 'on') or
+           state_attr('automation.bedroom_auto_on_manager', 'current') | int(-1) != 0 }}
+    then:
+    - wait_template: >-
+        {{ (is_state('binary_sensor.bedroom_occupancy', 'on') and
+            state_attr('automation.bedroom_auto_on_manager', 'current') | int(-1) == 0) or
+           not (is_state('light.bedroom_lights', 'on') and
+          (state_attr('light.bedroom_lights', 'entity_id') or []) | sort == members | sort and
+          expand(members) | selectattr('state', 'eq', 'on') | list | count == members | count and
+          member_epoch == (expand(members) | sort(attribute='entity_id') | map(attribute='last_updated') | map('string') | list) and
+          expand(enabled) | selectattr('state', 'eq', 'on') | list | count == enabled | count and
+          expand(disabled) | selectattr('state', 'eq', 'off') | list | count == disabled | count and
+          control_epoch == (expand(enabled + disabled) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list) and
+          is_number(states(lux_sensor)) and states(lux_sensor) | float(-1) >= 0) }}
+      timeout: '00:03:10'
+      continue_on_timeout: true
+  - condition: template
+    value_template: >-
+      {{ is_state('light.bedroom_lights', 'on') and
+      (state_attr('light.bedroom_lights', 'entity_id') or []) | sort == members | sort and
+      expand(members) | selectattr('state', 'eq', 'on') | list | count == members | count and
+      member_epoch == (expand(members) | sort(attribute='entity_id') | map(attribute='last_updated') | map('string') | list) and
+      expand(enabled) | selectattr('state', 'eq', 'on') | list | count == enabled | count and
+      expand(disabled) | selectattr('state', 'eq', 'off') | list | count == disabled | count and
+      control_epoch == (expand(enabled + disabled) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list) and
+      is_number(states(lux_sensor)) and states(lux_sensor) | float(-1) >= 0 }}
+  - condition: state
+    entity_id: binary_sensor.bedroom_occupancy
+    state: 'on'
+  - condition: template
+    value_template: >-
+      {{ state_attr('automation.bedroom_auto_on_manager', 'current') | int(-1) == 0 and
+         state_attr('automation.bedroom_manual_lights_off_disables_auto_on', 'current') | int(-1) == 0 }}
+  - variables:
+      occupancy_epoch: "{{ states.binary_sensor.bedroom_occupancy.last_changed | string }}"
+      baseline: >-
+        {{ states(lux_sensor) | float if states[lux_sensor].last_reported >= as_datetime(confirmed_at) else -1 }}
+      release_reason: "{{ 'schedule' if now().strftime('%H:%M') >= '16:30' else 'invalid' }}"
+  - if:
+    - condition: template
+      value_template: "{{ release_reason != 'schedule' }}"
+    then:
+    - wait_for_trigger:
+      - trigger: template
+        value_template: >-
+          {{ is_number(states(lux_sensor)) and baseline | float(-1) >= 0 and
+          now().hour >= 7 and now().strftime('%H:%M') < '16:30' and
+          states(lux_sensor) | float < 15 and
+          baseline | float - states(lux_sensor) | float >= 3 and
+          states(lux_sensor) | float <= baseline | float * 0.7 }}
+        for: '00:03:00'
+        id: cloud
+      - trigger: time
+        at: '16:30:00'
+        id: schedule
+      - trigger: template
+        value_template: >-
+          {{ not (is_state('light.bedroom_lights', 'on') and
+          (state_attr('light.bedroom_lights', 'entity_id') or []) | sort == members | sort and
+          expand(members) | selectattr('state', 'eq', 'on') | list | count == members | count and
+          member_epoch == (expand(members) | sort(attribute='entity_id') | map(attribute='last_updated') | map('string') | list) and
+          expand(enabled) | selectattr('state', 'eq', 'on') | list | count == enabled | count and
+          expand(disabled) | selectattr('state', 'eq', 'off') | list | count == disabled | count and
+          control_epoch == (expand(enabled + disabled) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list) and
+          is_number(states(lux_sensor)) and states(lux_sensor) | float(-1) >= 0 and
+          is_state('binary_sensor.bedroom_occupancy', 'on') and
+          occupancy_epoch == states.binary_sensor.bedroom_occupancy.last_changed | string) }}
+        id: invalidated
+      timeout: '12:00:00'
+      continue_on_timeout: true
+    - variables:
+        release_reason: "{{ wait.trigger.id if wait.trigger is not none else 'invalid' }}"
+  # A nested condition only exits its nested sequence in HA. The release
+  # reason must be checked at the outer level before any physical action.
+  - condition: template
+    value_template: "{{ release_reason in ['cloud', 'schedule'] }}"
+  - delay:
+      milliseconds: 150
+  - condition: template
+    value_template: >-
+      {{ is_state('light.bedroom_lights', 'on') and
+      (state_attr('light.bedroom_lights', 'entity_id') or []) | sort == members | sort and
+      expand(members) | selectattr('state', 'eq', 'on') | list | count == members | count and
+      member_epoch == (expand(members) | sort(attribute='entity_id') | map(attribute='last_updated') | map('string') | list) and
+      expand(enabled) | selectattr('state', 'eq', 'on') | list | count == enabled | count and
+      expand(disabled) | selectattr('state', 'eq', 'off') | list | count == disabled | count and
+      control_epoch == (expand(enabled + disabled) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list) and
+      is_number(states(lux_sensor)) and states(lux_sensor) | float(-1) >= 0 and
+      is_state('binary_sensor.bedroom_occupancy', 'on') and
+      occupancy_epoch == states.binary_sensor.bedroom_occupancy.last_changed | string and
+      state_attr('automation.bedroom_auto_on_manager', 'current') | int(-1) == 0 and
+      state_attr('automation.bedroom_manual_lights_off_disables_auto_on', 'current') | int(-1) == 0 }}
+  - variables:
+      scheduled: "{{ release_reason == 'schedule' or now().strftime('%H:%M') >= '16:30' }}"
+  - condition: template
+    value_template: >-
+      {{ scheduled or (is_number(states(lux_sensor)) and baseline | float(-1) >= 0 and
+      now().hour >= 7 and now().strftime('%H:%M') < '16:30' and
+      states(lux_sensor) | float < 15 and
+      baseline | float - states(lux_sensor) | float >= 3 and
+      states(lux_sensor) | float <= baseline | float * 0.7) }}
+  - choose:
+    - conditions:
+      - condition: template
+        value_template: "{{ scheduled }}"
+      sequence:
+      - action: light.turn_on
+        target:
+          entity_id: "{{ members }}"
+        data:
+          brightness_pct: 100
+          color_temp_kelvin: 3700
+          transition: 10
+    default:
+    # A cloud boost changes brightness only. Never send a group-on command.
+    - action: light.turn_on
+      target:
+        entity_id: "{{ members }}"
+      data:
+        brightness_pct: 100
+        transition: 10
+    # Confirm the new ownership after its bounded fade. Retain it only for
+    # the normal evening color change, not for any second brightness boost.
+    - delay: '00:00:10'
+    - wait_template: >-
+        {% set ns = namespace(count=0) %}
+        {% for light in expand(members) %}
+          {% if light.state == 'on' and
+                (light.context.id == states[this.entity_id].context.id or
+                 (light.context.user_id is none and light.context.parent_id is none)) and
+                ((light.attributes.get('brightness') | float(-999)) - 255) | abs <= 3 and
+                ((light.attributes.get('color_temp_kelvin') | float(-999)) - (initial_cct | float)) | abs <= 50 and
+                light.attributes.get('color_mode') in [none, 'color_temp'] %}
+            {% set ns.count = ns.count + 1 %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.count == members | count and
+           member_on_epoch == (expand(members) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list) }}
+      timeout: '00:00:03'
+      continue_on_timeout: true
+    - condition: template
+      value_template: >-
+        {% set ns = namespace(count=0) %}
+        {% for light in expand(members) %}
+          {% if light.state == 'on' and
+                (light.context.id == states[this.entity_id].context.id or
+                 (light.context.user_id is none and light.context.parent_id is none)) and
+                ((light.attributes.get('brightness') | float(-999)) - 255) | abs <= 3 and
+                ((light.attributes.get('color_temp_kelvin') | float(-999)) - (initial_cct | float)) | abs <= 50 and
+                light.attributes.get('color_mode') in [none, 'color_temp'] %}
+            {% set ns.count = ns.count + 1 %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.count == members | count and
+           member_on_epoch == (expand(members) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list) }}
+    - variables:
+        member_epoch: >-
+          {{ expand(members) | sort(attribute='entity_id') | map(attribute='last_updated') | map('string') | list }}
+    - condition: template
+      value_template: >-
+        {{ is_state('light.bedroom_lights', 'on') and
+        (state_attr('light.bedroom_lights', 'entity_id') or []) | sort == members | sort and
+        expand(members) | selectattr('state', 'eq', 'on') | list | count == members | count and
+        member_epoch == (expand(members) | sort(attribute='entity_id') | map(attribute='last_updated') | map('string') | list) and
+        expand(enabled) | selectattr('state', 'eq', 'on') | list | count == enabled | count and
+        expand(disabled) | selectattr('state', 'eq', 'off') | list | count == disabled | count and
+        control_epoch == (expand(enabled + disabled) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list) and
+        is_number(states(lux_sensor)) and states(lux_sensor) | float(-1) >= 0 and
+        is_state('binary_sensor.bedroom_occupancy', 'on') and
+        occupancy_epoch == states.binary_sensor.bedroom_occupancy.last_changed | string and
+        state_attr('automation.bedroom_auto_on_manager', 'current') | int(-1) == 0 and
+        state_attr('automation.bedroom_manual_lights_off_disables_auto_on', 'current') | int(-1) == 0 }}
+    - variables:
+        schedule_ready: "{{ now().strftime('%H:%M') >= '16:30' }}"
+    - if:
+      - condition: template
+        value_template: "{{ not schedule_ready }}"
+      then:
+      - wait_for_trigger:
+        - trigger: time
+          at: '16:30:00'
+          id: schedule
+        - trigger: template
+          value_template: >-
+            {{ not (is_state('light.bedroom_lights', 'on') and
+            (state_attr('light.bedroom_lights', 'entity_id') or []) | sort == members | sort and
+            expand(members) | selectattr('state', 'eq', 'on') | list | count == members | count and
+            member_epoch == (expand(members) | sort(attribute='entity_id') | map(attribute='last_updated') | map('string') | list) and
+            expand(enabled) | selectattr('state', 'eq', 'on') | list | count == enabled | count and
+            expand(disabled) | selectattr('state', 'eq', 'off') | list | count == disabled | count and
+            control_epoch == (expand(enabled + disabled) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list) and
+            is_number(states(lux_sensor)) and states(lux_sensor) | float(-1) >= 0 and
+            is_state('binary_sensor.bedroom_occupancy', 'on') and
+            occupancy_epoch == states.binary_sensor.bedroom_occupancy.last_changed | string) }}
+          id: invalidated
+        timeout: '12:00:00'
+        continue_on_timeout: true
+      - variables:
+          schedule_ready: "{{ wait.trigger is not none and wait.trigger.id == 'schedule' }}"
+    - condition: template
+      value_template: "{{ schedule_ready and now().strftime('%H:%M') >= '16:30' }}"
+    - delay:
+        milliseconds: 150
+    - condition: template
+      value_template: >-
+        {{ is_state('light.bedroom_lights', 'on') and
+        (state_attr('light.bedroom_lights', 'entity_id') or []) | sort == members | sort and
+        expand(members) | selectattr('state', 'eq', 'on') | list | count == members | count and
+        member_epoch == (expand(members) | sort(attribute='entity_id') | map(attribute='last_updated') | map('string') | list) and
+        expand(enabled) | selectattr('state', 'eq', 'on') | list | count == enabled | count and
+        expand(disabled) | selectattr('state', 'eq', 'off') | list | count == disabled | count and
+        control_epoch == (expand(enabled + disabled) | sort(attribute='entity_id') | map(attribute='last_changed') | map('string') | list) and
+        is_number(states(lux_sensor)) and states(lux_sensor) | float(-1) >= 0 and
+        is_state('binary_sensor.bedroom_occupancy', 'on') and
+        occupancy_epoch == states.binary_sensor.bedroom_occupancy.last_changed | string and
+        state_attr('automation.bedroom_auto_on_manager', 'current') | int(-1) == 0 and
+        state_attr('automation.bedroom_manual_lights_off_disables_auto_on', 'current') | int(-1) == 0 }}
+    - action: light.turn_on
+      target:
+        entity_id: "{{ members }}"
+      data:
+        color_temp_kelvin: 3700
+        transition: 10
 - alias: 'Bedroom: Manual Lights Off Disables Auto-On'
   description: Respect a direct or HomeKit Bridge group shutdown until Safe Auto-Off confirms vacancy.
   id: '1775000000004'
@@ -640,14 +1100,36 @@
           value_template: >-
             {{ is_state('input_boolean.bedroom_auto_on_enabled', 'on') and
                state_attr('automation.bedroom_manual_lights_off_disables_auto_on', 'current') | int(0) == 0 }}
-        - action: light.turn_on
-          data:
+        - variables:
             brightness_pct: '{% set lux = states(''sensor.myggspray_wrlss_mtn_sensor_illuminance'')
               | float(999) %} {% set time = now().strftime(''%H:%M'') %} {% set hour
               = now().hour %} {% if time >= ''16:30'' %}100{% elif hour < 7 %}5{%
-              elif lux < 15 %}60{% elif lux < 30 %}50{% else %}40{% endif %}'
+              elif lux < 15 %}85{% elif lux < 30 %}70{% else %}50{% endif %}'
             color_temp_kelvin: '{% set hour = now().hour %} {% if hour >= 20 or hour
               < 7 %}3500{% elif hour >= 16 %}3700{% else %}4000{% endif %}'
+        # Start ownership observation before the potentially blocking Matter call.
+        - if:
+          - condition: template
+            value_template: >-
+              {% set members = state_attr('light.bedroom_lights', 'entity_id') or [] %}
+              {{ is_state('light.bedroom_lights', 'off') and members | count > 0 and
+                 expand(members) | selectattr('state', 'eq', 'off') | list | count == members | count and
+                 brightness_pct | int(100) < 100 }}
+          then:
+          - event: bedroom_auto_brightness_session_started
+            event_data:
+              source: "{{ this.entity_id }}"
+              members: "{{ state_attr('light.bedroom_lights', 'entity_id') | list }}"
+              brightness_pct: "{{ brightness_pct | int }}"
+              color_temp_kelvin: "{{ color_temp_kelvin | int }}"
+        - condition: template
+          value_template: >-
+            {{ is_state('input_boolean.bedroom_auto_on_enabled', 'on') and
+               state_attr('automation.bedroom_manual_lights_off_disables_auto_on', 'current') | int(0) == 0 }}
+        - action: light.turn_on
+          data:
+            brightness_pct: "{{ brightness_pct | int }}"
+            color_temp_kelvin: "{{ color_temp_kelvin | int }}"
             transition: 1
           target:
             entity_id: light.bedroom_lights
@@ -1476,10 +1958,31 @@
         - condition: state
           entity_id: input_boolean.automations_enabled
           state: 'on'
+        - variables:
+            brightness_pct: "{% set lux = states('sensor.myggspray_wrlss_mtn_sensor_illuminance') | float(999) %} {% set time = now().strftime('%H:%M') %} {% set hour = now().hour %} {% if time >= '16:30' %}100{% elif hour < 7 %}5{% elif lux < 15 %}85{% elif lux < 30 %}70{% else %}50{% endif %}"
+            color_temp_kelvin: "{% set hour = now().hour %} {% if hour >= 20 or hour < 7 %}3500{% elif hour >= 16 %}3700{% else %}4000{% endif %}"
+        # Start ownership observation before the potentially blocking Matter call.
+        - if:
+          - condition: template
+            value_template: >-
+              {% set members = state_attr('light.bedroom_lights', 'entity_id') or [] %}
+              {{ is_state('light.bedroom_lights', 'off') and members | count > 0 and
+                 expand(members) | selectattr('state', 'eq', 'off') | list | count == members | count and
+                 brightness_pct | int(100) < 100 }}
+          then:
+          - event: bedroom_auto_brightness_session_started
+            event_data:
+              source: "{{ this.entity_id }}"
+              members: "{{ state_attr('light.bedroom_lights', 'entity_id') | list }}"
+              brightness_pct: "{{ brightness_pct | int }}"
+              color_temp_kelvin: "{{ color_temp_kelvin | int }}"
+        - condition: state
+          entity_id: input_boolean.automations_enabled
+          state: 'on'
         - action: light.turn_on
           data:
-            brightness_pct: "{% set lux = states('sensor.myggspray_wrlss_mtn_sensor_illuminance') | float(999) %} {% set time = now().strftime('%H:%M') %} {% set hour = now().hour %} {% if time >= '16:30' %}100{% elif hour < 7 %}5{% elif lux < 15 %}60{% elif lux < 30 %}50{% else %}40{% endif %}"
-            color_temp_kelvin: "{% set hour = now().hour %} {% if hour >= 20 or hour < 7 %}3500{% elif hour >= 16 %}3700{% else %}4000{% endif %}"
+            brightness_pct: "{{ brightness_pct | int }}"
+            color_temp_kelvin: "{{ color_temp_kelvin | int }}"
             transition: 1
           target:
             entity_id: light.bedroom_lights

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import pytest
 
+from homeassistant.helpers.template import Template
 from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
 
 
 def _brightness_setting(call_data: dict[str, object], key: str) -> int:
@@ -220,3 +222,44 @@ async def test_sleep_override_active_blocks_bedroom_auto_on(
 
 
 
+
+def _lux_brightness_templates(config):
+    """Find the bedroom daytime templates in parsed YAML, including door variables."""
+    if isinstance(config, dict):
+        for key, value in config.items():
+            if (
+                key in {"brightness_pct", "door_brightness_pct"}
+                and isinstance(value, str)
+                and "sensor.myggspray_wrlss_mtn_sensor_illuminance" in value
+            ):
+                yield value
+            else:
+                yield from _lux_brightness_templates(value)
+    elif isinstance(config, list):
+        for item in config:
+            yield from _lux_brightness_templates(item)
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute", "lux", "expected"),
+    [
+        (6, 59, "11", 5),
+        (7, 0, "11", 85),
+        (16, 29, "14.9", 85),
+        (16, 29, "15", 70),
+        (16, 29, "29.9", 70),
+        (16, 29, "30", 50),
+        (16, 29, "unavailable", 50),
+        (16, 30, "11", 100),
+        (16, 30, "30", 100),
+    ],
+)
+async def test_bedroom_lux_brightness_boundaries(
+    hass, freezer, automations_yaml, hour, minute, lux, expected
+) -> None:
+    """All five initial lighting paths use the same targets; this does not change trigger eligibility."""
+    freezer.move_to(dt_util.now().replace(hour=hour, minute=minute, second=0, microsecond=0))
+    hass.states.async_set("sensor.myggspray_wrlss_mtn_sensor_illuminance", lux)
+    templates = list(_lux_brightness_templates(automations_yaml))
+    assert len(templates) == 5
+    assert [int(Template(template, hass).async_render()) for template in templates] == [expected] * 5
