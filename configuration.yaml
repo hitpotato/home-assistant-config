@@ -7,6 +7,36 @@ frontend:
 
 automation: !include automations.yaml
 script: !include scripts.yaml
+# Keep the critical push payload intact; a direct script call returns only when
+# the notify service itself returned. This is not proof of handset delivery.
+script air_quality_helpers:
+  air_quality_critical_push:
+    alias: Air Quality Critical Push
+    mode: parallel
+    max: 4
+    sequence:
+      # A raw state change may arrive between the caller's last check and
+      # the script service actually starting. Never send from an old episode.
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and
+             states(sensor) | float(0) > limit | float and
+             (states(marker) | from_json({})).get('id') == episode_id and
+             (states(marker) | from_json({})).get('phase') == 'in_flight' }}
+      - action: notify.mobile_app_public_phone_219d4b8e97d77b29
+        data:
+          message: "{{ message }}"
+          data:
+            push:
+              sound:
+                critical: 1
+                name: default
+                volume: 0.3
+      - variables:
+          result:
+            accepted: true
+      - stop: Notify service returned (handset receipt is not confirmed)
+        response_variable: result
 scene: !include scenes.yaml
 
 input_boolean:
@@ -37,22 +67,115 @@ timer:
     restore: true
 
 input_text:
+  # These existing helpers now store an episode's bounded progress, including
+  # the next absolute deadline. Full HA restart retains the original policy
+  # of beginning a fresh debounce; YAML/template reload preserves progress.
+  # Migration from a plain timestamp marker: load scripts and these helpers
+  # before reloading automations. Either wait for both raw readings to be
+  # normal, or explicitly choose a fresh full HA restart (a new alert can follow).
   pm25_notified_episode:
     initial: ""
+    max: 255
   co2_notified_episode:
     initial: ""
+    max: 255
 
 template:
-  - binary_sensor:
-      # last_changed identifies an uninterrupted, enabled high reading.
+  # Independently witness high episodes while alert automations are detached.
+  # RestoreEntity normally preserves the token through template.reload. A
+  # missing restore with an unchanged master and no witnessed raw rising edge
+  # may retain the known marker token; do not guess that pollution began anew.
+  - triggers:
+    - trigger: state
+      entity_id: sensor.alpstuga_air_quality_monitor_pm2_5
+      to:
+      id: reading
+    - trigger: state
+      entity_id: input_boolean.automations_enabled
+      to:
+      id: master
+    - trigger: homeassistant
+      event: start
+      id: start
+    - trigger: event
+      event_type: event_template_reloaded
+      id: reload
+    binary_sensor:
       - name: "PM25 Alert Active"
-        state: >
-          {{ is_state('input_boolean.automations_enabled', 'on') and
-             states('sensor.alpstuga_air_quality_monitor_pm2_5') | float(0) > 40 }}
+        unique_id: pm25_alert_episode_witness
+        state: >-
+          {% set reading = (trigger.to_state.state if trigger.to_state is not none else 'unknown') if trigger.id == 'reading'
+             else states('sensor.alpstuga_air_quality_monitor_pm2_5') %}
+          {% set master = (trigger.to_state.state if trigger.to_state is not none else 'unknown') if trigger.id == 'master'
+             else states('input_boolean.automations_enabled') %}
+          {{ master == 'on' and reading | float(0) > 40 }}
+        attributes:
+          episode: >-
+            {% set reading = (trigger.to_state.state if trigger.to_state is not none else 'unknown') if trigger.id == 'reading'
+               else states('sensor.alpstuga_air_quality_monitor_pm2_5') %}
+            {% set master = (trigger.to_state.state if trigger.to_state is not none else 'unknown') if trigger.id == 'master'
+               else states('input_boolean.automations_enabled') %}
+            {% set master_epoch = trigger.to_state.last_changed | string if trigger.id == 'master' and trigger.to_state is not none
+               else states.input_boolean.automations_enabled.last_changed | string if states.input_boolean.automations_enabled is not none else '' %}
+            {% if master == 'on' and reading | float(0) > 40 %}
+              {% set old = this.attributes.get('episode', '') if this is not none and this.state == 'on' else '' %}
+              {% set progress = states('input_text.pm25_notified_episode') | from_json({}) %}
+              {% if old and '|' in old and trigger.id != 'start' and this.attributes.get('master_epoch') == master_epoch %}{{ old }}
+              {% elif (trigger.id == 'reload' or (trigger.id == 'reading' and trigger.from_state is not none and
+                         trigger.from_state.state | float(0) > 40)) and progress is mapping and
+                         progress.get('master_epoch') == master_epoch and progress.get('witness') is string and
+                         '|' in progress.get('witness') %}{{ progress.witness }}
+              {% else %}{{ now().isoformat() ~ '|' ~ (trigger.to_state.context.id if trigger.id in ['reading', 'master'] and trigger.to_state is not none else now().timestamp()) }}{% endif %}
+            {% else %}{{ '' }}{% endif %}
+          master_epoch: >-
+            {{ trigger.to_state.last_changed | string if trigger.id == 'master' and trigger.to_state is not none
+               else states.input_boolean.automations_enabled.last_changed | string if states.input_boolean.automations_enabled is not none else '' }}
+  - triggers:
+    - trigger: state
+      entity_id: sensor.alpstuga_air_quality_monitor_carbon_dioxide
+      to:
+      id: reading
+    - trigger: state
+      entity_id: input_boolean.automations_enabled
+      to:
+      id: master
+    - trigger: homeassistant
+      event: start
+      id: start
+    - trigger: event
+      event_type: event_template_reloaded
+      id: reload
+    binary_sensor:
       - name: "CO2 Alert Active"
-        state: >
-          {{ is_state('input_boolean.automations_enabled', 'on') and
-             states('sensor.alpstuga_air_quality_monitor_carbon_dioxide') | float(0) > 1000 }}
+        unique_id: co2_alert_episode_witness
+        state: >-
+          {% set reading = (trigger.to_state.state if trigger.to_state is not none else 'unknown') if trigger.id == 'reading'
+             else states('sensor.alpstuga_air_quality_monitor_carbon_dioxide') %}
+          {% set master = (trigger.to_state.state if trigger.to_state is not none else 'unknown') if trigger.id == 'master'
+             else states('input_boolean.automations_enabled') %}
+          {{ master == 'on' and reading | float(0) > 1000 }}
+        attributes:
+          episode: >-
+            {% set reading = (trigger.to_state.state if trigger.to_state is not none else 'unknown') if trigger.id == 'reading'
+               else states('sensor.alpstuga_air_quality_monitor_carbon_dioxide') %}
+            {% set master = (trigger.to_state.state if trigger.to_state is not none else 'unknown') if trigger.id == 'master'
+               else states('input_boolean.automations_enabled') %}
+            {% set master_epoch = trigger.to_state.last_changed | string if trigger.id == 'master' and trigger.to_state is not none
+               else states.input_boolean.automations_enabled.last_changed | string if states.input_boolean.automations_enabled is not none else '' %}
+            {% if master == 'on' and reading | float(0) > 1000 %}
+              {% set old = this.attributes.get('episode', '') if this is not none and this.state == 'on' else '' %}
+              {% set progress = states('input_text.co2_notified_episode') | from_json({}) %}
+              {% if old and '|' in old and trigger.id != 'start' and this.attributes.get('master_epoch') == master_epoch %}{{ old }}
+              {% elif (trigger.id == 'reload' or (trigger.id == 'reading' and trigger.from_state is not none and
+                         trigger.from_state.state | float(0) > 1000)) and progress is mapping and
+                         progress.get('master_epoch') == master_epoch and progress.get('witness') is string and
+                         '|' in progress.get('witness') %}{{ progress.witness }}
+              {% else %}{{ now().isoformat() ~ '|' ~ (trigger.to_state.context.id if trigger.id in ['reading', 'master'] and trigger.to_state is not none else now().timestamp()) }}{% endif %}
+            {% else %}{{ '' }}{% endif %}
+          master_epoch: >-
+            {{ trigger.to_state.last_changed | string if trigger.id == 'master' and trigger.to_state is not none
+               else states.input_boolean.automations_enabled.last_changed | string if states.input_boolean.automations_enabled is not none else '' }}
+  - binary_sensor:
       # Changes only when door/lux validity changes, not normal readings.
       - name: "Bedroom Door Lux Valid"
         unique_id: bedroom_door_lux_valid
