@@ -219,6 +219,100 @@ def test_refresh_uses_private_working_tree_state(
     assert "- automations.yaml" in output
 
 
+
+@pytest.mark.parametrize("case", [
+    "unchanged", "trailing_code", "private_identity_edit", "private_identity_commit",
+    "missing_binding", "stale_binding", "public_mirror_edit", "private_symlink", "public_symlink",
+])
+def test_refresh_preserves_masks_only_with_exact_bound_baseline(
+    case, tmp_path, monkeypatch, capsys
+):
+    from check_yaml_parity import parity_mismatches
+
+    public = tmp_path / "public"
+    private = tmp_path / "private"
+    init_repo(public)
+    init_repo(private)
+    config = "notify_target: notify.mobile_app_synthetic_original\n"
+    old_auto = "- alias: old\n"
+    new_auto = "- alias: new\n"
+    write_private_yaml(private, config, old_auto)
+    commit_all(private, "private base")
+    original = git(private, "rev-parse", "HEAD")
+    patch_repo_paths(monkeypatch, public_repo=public, private_repo=private)
+    yaml_flow.sanitize_from_private_repo(private)
+    commit_all(public, "public base")
+
+    git(public, "switch", "-c", "feature")
+    git(private, "switch", "-c", "feature")
+    write_private_yaml(private, config, new_auto)
+    commit_all(private, "private feature")
+    target = git(private, "rev-parse", "HEAD")
+    yaml_flow.sanitize_from_private_repo(private)
+    commit_all(public, "public feature")
+    feature = git(public, "rev-parse", "HEAD")
+    git(public, "switch", "main")
+    git(public, "merge", "--no-ff", "feature", "-m", "reviewed mirror promotion")
+    git(private, "switch", "main")
+    git(private, "merge", "--ff-only", "feature")
+
+    if case != "missing_binding":
+        git(private, "tag", "ha-sync/" + feature, original if case == "stale_binding" else target)
+    if case == "trailing_code":
+        (public / "code.txt").write_text("code-only change")
+        commit_all(public, "trailing code")
+    git(public, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(private, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    if case.startswith("private_identity"):
+        # Same canonical redaction and behavior, but a different real device
+        # must still produce an actual mirror edit and require a new binding.
+        write_private_yaml(private, config.replace("original", "replacement"), new_auto)
+        assert parity_mismatches(public, private) == []
+        if case.endswith("commit"):
+            commit_all(private, "replace identity")
+    if case == "public_mirror_edit":
+        write_public_yaml(public, "mode: unrelated\n", new_auto)
+        commit_all(public, "local public change")
+    if case in ("private_symlink", "public_symlink"):
+        repo = private if case == "private_symlink" else public
+        original_text = (repo / "configuration.yaml").read_text()
+        (repo / "configuration.yaml").unlink()
+        target_file = tmp_path / "synthetic_config"
+        target_file.write_text(original_text)
+        (repo / "configuration.yaml").symlink_to(target_file)
+        if case == "public_symlink":
+            commit_all(public, "committed public symlink")
+
+    before = tuple((public / f).read_bytes() for f in ("configuration.yaml", "automations.yaml"))
+    # Use a spy rather than relying on random new masks to differ.
+    called = []
+    real_sanitize = yaml_flow.sanitize_from_private_repo
+    def sanitize(repo):
+        called.append(repo)
+        real_sanitize(repo)
+    monkeypatch.setattr(yaml_flow, "sanitize_from_private_repo", sanitize)
+    if case in ("private_symlink", "public_symlink"):
+        with pytest.raises(SystemExit, match="regular non-symlink files"):
+            yaml_flow.refresh()
+        assert called == []
+        assert target_file.read_text() == original_text
+        assert tuple((public / f).read_bytes() for f in ("configuration.yaml", "automations.yaml")) == before
+        return
+
+    yaml_flow.refresh()
+    after = tuple((public / f).read_bytes() for f in ("configuration.yaml", "automations.yaml"))
+
+    if case in ("unchanged", "trailing_code"):
+        assert called == []
+        assert before == after
+        assert "exact private source and bound public baseline verified locally" in capsys.readouterr().out
+    else:
+        assert called == [private]
+        assert parity_mismatches(public, private) == []
+        assert b"synthetic_replacement" not in after[0]
+        assert after != before
+
 def test_start_creates_private_branch_from_origin_main_without_rewriting_public_yaml(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

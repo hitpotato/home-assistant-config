@@ -869,3 +869,199 @@ async def test_night_light_repeat_requires_room_dark(
     finally:
         await hass.services.async_call("automation", "turn_off", {"entity_id": automation}, blocking=True)
         await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("master_initial", ["on", "off"])
+@pytest.mark.parametrize("target", ["light.bedroom_lights", "light.window_light"])
+@pytest.mark.freeze_time("2026-05-05 03:30:00-07:00")
+async def test_idle_homekit_off_preserves_sleep_manual_intent(
+    hass, late_night_dim_light_config, input_boolean_service_calls, freezer,
+    master_initial, target,
+):
+    """Native HomeKit event + same userless service context, not HA UI context."""
+    import asyncio
+    from homeassistant.core import Context
+    from homeassistant.helpers.entity import entity_sources
+
+    hold = "input_boolean.bedroom_night_light_manual_hold"
+    master = "input_boolean.automations_enabled"
+    sleep = "input_boolean.sleeping_mode"
+    motion = "binary_sensor.myggspray_wrlss_mtn_sensor_occupancy"
+    window = "light.window_light"
+    group = "light.bedroom_lights"
+    members = [window, "light.desk_light", "light.bed_light", "light.tv_light"]
+    automation = "automation.bedroom_late_night_dim_light_mode"
+    for entity, state in {
+        master: master_initial, sleep: "on", "input_boolean.focus_mode": "off",
+        hold: "off", motion: "off", **{m: "off" for m in members},
+    }.items():
+        hass.states.async_set(entity, state)
+    hass.states.async_set(window, "on", NIGHT_ATTRS)
+    entity_sources(hass)[group] = {"domain": "group"}
+    hass.states.async_set(group, "on", {"entity_id": members})
+    calls = []
+
+    async def light_off(call):
+        calls.append(call.service)
+        for member in members if target == group else [window]:
+            hass.states.async_set(member, "off", context=call.context)
+        hass.states.async_set(group, "off", {"entity_id": members}, context=call.context)
+
+    async def light_on(call):
+        calls.append(call.service)
+        hass.states.async_set(window, "on", NIGHT_ATTRS, context=call.context)
+        hass.states.async_set(group, "on", {"entity_id": members}, context=call.context)
+
+    hass.services.async_register("light", "turn_off", light_off)
+    hass.services.async_register("light", "turn_on", light_on)
+    assert await async_setup_component(hass, "automation", late_night_dim_light_config)
+    await hass.async_block_till_done()
+    async def drain():
+        for _ in range(80):
+            await asyncio.sleep(0)
+
+    # HomeKit Bridge async_call_service creates exactly this Context and emits
+    # the dedicated event before calling the corresponding light service.
+    ctx = Context()
+    hass.bus.async_fire("homekit_state_change", {
+        "entity_id": target, "service": "turn_off", "value": "Set state to False",
+    }, context=ctx)
+    await hass.services.async_call("light", "turn_off", {"entity_id": target}, context=ctx, blocking=True)
+    await drain()
+    assert hass.states.is_state(hold, "on")
+    hass.states.async_set(master, "on")
+    hass.states.async_set(motion, "on")
+    await drain()
+    assert calls == ["turn_off"]
+    assert hass.states.is_state(window, "off")
+    # A genuine new Sleep session clears the hold and permits normal motion.
+    hass.states.async_set(sleep, "off")
+    await drain()
+    hass.states.async_set(sleep, "on")
+    await drain()
+    assert hass.states.is_state(hold, "off")
+    hass.states.async_set(motion, "off")
+    await drain()
+    hass.states.async_set(motion, "on")
+    await drain()
+    assert calls == ["turn_off", "turn_on"]
+    await hass.services.async_call("automation", "turn_off", {"entity_id": automation}, blocking=True)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("target,service,sleep,expected", [
+    ("light.bedroom_lights", "turn_on", "on", "on"),
+    ("light.bedroom_lights", "toggle", "on", "on"),
+    ("light.other", "turn_off", "on", "off"),
+    ("light.bedroom_lights", "unrelated_service", "on", "off"),
+    ("light.bedroom_lights", "turn_off", "off", "off"),
+])
+async def test_homekit_hold_only_explicit_relevant_sleep_intent(
+    hass, late_night_dim_light_config, input_boolean_service_calls,
+    target, service, sleep, expected,
+):
+    from homeassistant.core import Context
+    hold = "input_boolean.bedroom_night_light_manual_hold"
+    for entity, state in {
+        "input_boolean.automations_enabled": "off", "input_boolean.sleeping_mode": sleep,
+        "input_boolean.focus_mode": "off", hold: "off", "light.window_light": "off",
+        "light.bedroom_lights": "off",
+    }.items():
+        hass.states.async_set(entity, state)
+    assert await async_setup_component(hass, "automation", late_night_dim_light_config)
+    await hass.async_block_till_done()
+    # The dedicated event represents intent before delayed hardware feedback.
+    hass.bus.async_fire("homekit_state_change", {"entity_id": target, "service": service}, context=Context())
+    await hass.async_block_till_done()
+    assert hass.states.is_state(hold, expected)
+
+
+@pytest.mark.parametrize("subsequent_motion", ["stays_on", "new_off", "off_on_off", "manual_takeover"])
+@pytest.mark.freeze_time("2026-05-05 03:30:00-07:00")
+async def test_returning_motion_during_final_intent_drain_keeps_original_cycle(
+    hass, late_night_dim_light_config, light_service_calls, input_boolean_service_calls, freezer,
+    subsequent_motion,
+):
+    import asyncio
+    from homeassistant.core import Context
+    hold = "input_boolean.bedroom_night_light_manual_hold"
+    motion = "binary_sensor.myggspray_wrlss_mtn_sensor_occupancy"
+    window = "light.window_light"
+    automation = "automation.bedroom_late_night_dim_light_mode"
+    for entity, state in {
+        "input_boolean.sleeping_mode": "on", hold: "off", "input_boolean.automations_enabled": "on",
+        "input_boolean.focus_mode": "off", window: "off", "light.bedroom_lights": "off", motion: "off",
+    }.items():
+        hass.states.async_set(entity, state)
+    assert await async_setup_component(hass, "automation", late_night_dim_light_config)
+    await hass.async_block_till_done()
+    async def drain():
+        for _ in range(80):
+            await asyncio.sleep(0)
+    async def tick(seconds):
+        freezer.tick(timedelta(seconds=seconds))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await drain()
+    def services():
+        return [c.service for c in light_service_calls]
+
+    hass.states.async_set(motion, "on")
+    await tick(0)
+    await tick(3)
+    hass.states.async_set(motion, "off")
+    await drain()
+    await tick(2.1)  # original 2s off debounce completed; 150ms drain started
+    assert services() == ["turn_on"]
+    hass.states.async_set(motion, "on")
+    await drain()
+    await tick(0.2)
+    assert services() == ["turn_on"]   # stale vacancy cannot cause off/on blink
+    assert hass.states.is_state(window, "on")
+    assert hass.states.is_state(hold, "off")
+
+    if subsequent_motion == "manual_takeover":
+        # A manual command during the replacement wait still takes precedence.
+        hass.bus.async_fire("homekit_state_change", {
+            "entity_id": "light.bedroom_lights", "service": "turn_on",
+        }, context=Context())
+        await drain()
+        await tick(50)
+        assert services() == ["turn_on"]
+        assert hass.states.is_state(hold, "on")
+        assert hass.states.is_state(window, "on")
+    elif subsequent_motion in ("new_off", "off_on_off"):
+        hass.states.async_set(motion, "off")
+        await drain()
+        if subsequent_motion == "off_on_off":
+            await tick(1)
+            hass.states.async_set(motion, "on")
+            await tick(0.1)
+            hass.states.async_set(motion, "off")
+            await drain()
+            # The current off edge differs from the preceding debounce epoch.
+            await tick(1)
+            await tick(0.2)
+            assert services() == ["turn_on"]
+            await tick(0.9)
+        else:
+            await tick(1.9)
+            assert services() == ["turn_on"]
+            await tick(0.2)
+        await tick(0.2)
+        # The fresh continuous off interval earns an ordinary, final shutdown.
+        assert services() == ["turn_on", "turn_off"]
+        assert hass.states.is_state(hold, "off")
+        await tick(5)
+        assert services() == ["turn_on", "turn_off"]
+    else:
+        # Motion remains on, but the original 50s cap must not restart.
+        await tick(44.6)  # 49.9s since original ON
+        assert services() == ["turn_on"]
+        await tick(0.2)
+        await tick(0.2)
+        assert services() == ["turn_on", "turn_off"]
+        await tick(5)
+        assert services() == ["turn_on", "turn_off", "turn_on"]
+        assert hass.states.is_state(hold, "off")
+    await hass.services.async_call("automation", "turn_off", {"entity_id": automation}, blocking=True)
+    await hass.async_block_till_done()

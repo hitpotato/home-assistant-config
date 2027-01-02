@@ -245,11 +245,90 @@ def start() -> None:
     print("Run `uv run python scripts/yaml_flow.py refresh` when you want to rewrite public YAML.")
 
 
+def unchanged_bound_pair(private_repo: Path) -> bool:
+    """Skip random remasking only for an exact, locally proven synced pair.
+
+    Cached origin/main refs and the owner binding are an optimization, not
+    remote authorization. If unavailable, stale or ambiguous, sanitize as
+    before; remote publication still requires the existing full proof.
+    """
+    from yaml_sync_proof import (
+        MIRRORS, MAX_DISCOVERY_COMMITS, ProofError, _git, _oid_output,
+        _parity, _separate, public_promotions, snapshot_pair,
+    )
+
+    try:
+        _separate(REPO_ROOT, private_repo)
+        for repo in (REPO_ROOT, private_repo):
+            if Path(os.fsdecode(_git(repo, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve() != repo.resolve():
+                return False
+
+        public_main = _oid_output(_git(REPO_ROOT, "rev-parse", "--verify", "refs/remotes/origin/main"))
+        private_main = _oid_output(_git(private_repo, "rev-parse", "--verify", "refs/remotes/origin/main"))
+        public = snapshot_pair(REPO_ROOT, public_main)
+        private = snapshot_pair(private_repo, private_main)
+
+        # Git's status and canonical redaction are not raw-byte proofs.
+        # Hash both regular working-tree files without Git's content filters.
+        def working_pair_matches(repo: Path, blobs: tuple[str, str]) -> bool:
+            for name, oid in zip(MIRRORS, blobs, strict=True):
+                path = repo / name
+                if path.is_symlink() or not path.is_file():
+                    return False
+                if _oid_output(_git(repo, "hash-object", "--no-filters", "--", name)) != oid:
+                    return False
+            return True
+
+        if not working_pair_matches(REPO_ROOT, public.blobs) or not working_pair_matches(private_repo, private.blobs):
+            return False
+
+        # Identify the last actual mirror-changing merge, allowing code-only
+        # public commits afterward. The existing discovery proof checks exact
+        # merged feature blobs and ancestry, rejecting unbound direct edits.
+        chain = _git(REPO_ROOT, "rev-list", "--first-parent",
+                     f"--max-count={MAX_DISCOVERY_COMMITS + 1}", public_main, "--").decode("ascii").splitlines()
+        if not chain or chain[0] != public_main:
+            return False
+        for parent in chain[1:]:
+            baseline = snapshot_pair(REPO_ROOT, parent)
+            if baseline.blobs == public.blobs:
+                continue
+            promotions = public_promotions(REPO_ROOT, baseline.commit, public_main)
+            if len(promotions) != 1:
+                return False
+            tag = "refs/tags/ha-sync/" + promotions[0].head
+            bound = _oid_output(_git(private_repo, "rev-parse", "--verify", tag))
+            if bound != private.commit:
+                return False
+            _parity(REPO_ROOT, public, private_repo, private)
+            # Verify again after the slower parity operation. No claim is
+            # made about concurrent editor writes after this local check.
+            return (
+                _oid_output(_git(REPO_ROOT, "rev-parse", "--verify", "refs/remotes/origin/main")) == public_main
+                and _oid_output(_git(private_repo, "rev-parse", "--verify", "refs/remotes/origin/main")) == private_main
+                and _oid_output(_git(private_repo, "rev-parse", "--verify", tag)) == bound
+                and working_pair_matches(REPO_ROOT, public.blobs)
+                and working_pair_matches(private_repo, private.blobs)
+            )
+    except (ProofError, OSError, UnicodeError, ValueError, RuntimeError):
+        pass
+    return False
+
+
 def refresh() -> None:
     """Refresh the public mirror from the current private working tree."""
     private_repo = resolve_private_repo_path()
     ensure_repo_exists(private_repo)
     ensure_clean_public_yaml("refresh")
+    # The ordinary sanitizer reads and writes the selected YAML paths. Never
+    # follow a YAML symlink even if the exact-baseline proof is unavailable.
+    paths = (*private_yaml_paths(private_repo), PUBLIC_CONFIGURATION, PUBLIC_AUTOMATIONS)
+    if any(path.is_symlink() or not path.is_file() for path in paths):
+        raise SystemExit("Refresh requires both source and target YAML pairs to be regular non-symlink files.")
+
+    if unchanged_bound_pair(private_repo):
+        print("Public YAML unchanged (exact private source and bound public baseline verified locally).")
+        return
 
     sanitize_from_private_repo(private_repo)
 

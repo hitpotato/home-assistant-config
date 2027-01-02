@@ -1,117 +1,341 @@
-- actions:
-  - variables:
-      episode: "{{ states.binary_sensor.pm25_alert_active.last_changed.isoformat() if is_state('binary_sensor.pm25_alert_active', 'on') else '' }}"
-  - condition: template
-    value_template: "{{ not episode or states('input_text.pm25_notified_episode') != episode }}"
-  - wait_template: >-
-      {{ not (is_state('input_boolean.automations_enabled', 'on') and
-         states('sensor.alpstuga_air_quality_monitor_pm2_5') | float(0) > 40) }}
-    timeout:
-      # Reload replaces the running automation, not the continuous high episode.
-      seconds: >-
-        {% set elapsed = [0, as_timestamp(now()) - as_timestamp(episode)] | max
-           if episode and trigger.platform == 'event' else 0 %}
-        {{ [0, 20 - elapsed] | max }}
-  - condition: template
-    value_template: >-
-      {{ not wait.completed and is_state('input_boolean.automations_enabled', 'on') and
-         states('sensor.alpstuga_air_quality_monitor_pm2_5') | float(0) > 40 }}
-  - action: notify.mobile_app_public_phone_219d4b8e97d77b29
-    data:
-      data:
-        push:
-          sound:
-            critical: 1
-            name: default
-            volume: 0.3
-      message: "PM2.5 is high! Current level: {{ states('sensor.alpstuga_air_quality_monitor_pm2_5')\
-        \ }} \xB5g/m\xB3"
-    metadata: {}
-  - condition: template
-    value_template: "{{ episode != '' }}"
-  - action: input_text.set_value
-    target:
-      entity_id: input_text.pm25_notified_episode
-    data:
-      value: "{{ episode }}"
-  alias: PM2.5 alert
-  conditions:
-  - condition: state
-    entity_id: input_boolean.automations_enabled
-    state: 'on'
-  - condition: numeric_state
-    entity_id: sensor.alpstuga_air_quality_monitor_pm2_5
-    above: 40
-  - condition: template
-    value_template: "{{ trigger.platform != 'event' or this.attributes.current == 0 }}"
-  description: ''
+- alias: PM2.5 alert
   id: '1770454261000'
+  description: One alert per continuous enabled high episode, with bounded retries.
   mode: restart
   triggers:
+  - trigger: state
+    entity_id: sensor.alpstuga_air_quality_monitor_pm2_5
+    to:
+    id: reading
+  - trigger: state
+    entity_id: input_boolean.automations_enabled
+    to:
+    id: master
   - trigger: state
     entity_id: binary_sensor.pm25_alert_active
-    to: 'on'
+    attribute: episode
+    id: witness
   - trigger: homeassistant
     event: start
+    id: start
   - trigger: event
     event_type: automation_reloaded
-- actions:
-  - variables:
-      episode: "{{ states.binary_sensor.co2_alert_active.last_changed.isoformat() if is_state('binary_sensor.co2_alert_active', 'on') else '' }}"
-  - condition: template
-    value_template: "{{ not episode or states('input_text.co2_notified_episode') != episode }}"
-  - wait_template: >-
-      {{ not (is_state('input_boolean.automations_enabled', 'on') and
-         states('sensor.alpstuga_air_quality_monitor_carbon_dioxide') | float(0) > 1000) }}
-    timeout:
-      # Reload replaces the running automation, not the continuous high episode.
-      seconds: >-
-        {% set elapsed = [0, as_timestamp(now()) - as_timestamp(episode)] | max
-           if episode and trigger.platform == 'event' else 0 %}
-        {{ [0, 60 - elapsed] | max }}
+    id: reload
+  conditions:
+  # Raw falling edges stop the current episode promptly. A restored,
+  # independently witnessed rising edge is the only normal new start.
   - condition: template
     value_template: >-
-      {{ not wait.completed and is_state('input_boolean.automations_enabled', 'on') and
-         states('sensor.alpstuga_air_quality_monitor_carbon_dioxide') | float(0) > 1000 }}
-  - action: notify.mobile_app_public_phone_219d4b8e97d77b29
-    data:
+      {% if trigger.id == 'reading' %}
+        {{ (trigger.from_state is not none and trigger.from_state.state | float(0) > 40)
+           and (trigger.to_state is none or trigger.to_state.state | float(0) <= 40) }}
+      {% elif trigger.id == 'master' %}
+        {{ (trigger.from_state is not none and trigger.from_state.state == 'on')
+           and (trigger.to_state is none or trigger.to_state.state != 'on') }}
+      {% elif trigger.id == 'witness' %}
+        {% set token = state_attr('binary_sensor.pm25_alert_active', 'episode') %}
+        {% set previous = states('input_text.pm25_notified_episode') | from_json({}) %}
+        {{ token is string and '|' in token and
+             (previous is not mapping or previous.get('witness') != token) }}
+      {% elif trigger.id == 'reload' %}
+        {{ this.attributes.current == 0 }}
+      {% else %} true {% endif %}
+  actions:
+  - variables:
+      marker: input_text.pm25_notified_episode
+      witness_entity: binary_sensor.pm25_alert_active
+      sensor: sensor.alpstuga_air_quality_monitor_pm2_5
+      record: "{{ states(marker) | from_json({}) }}"
+      witness: "{{ state_attr(witness_entity, 'episode') or '' }}"
+  - if:
+    - condition: template
+      value_template: >-
+        {{ not (is_state('input_boolean.automations_enabled', 'on') and states(sensor) | float(0) > 40) or
+           (trigger.id in ['reading', 'master'] and not is_state(witness_entity, 'on')) }}
+    then:
+    - action: input_text.set_value
+      target:
+        entity_id: "{{ marker }}"
       data:
-        push:
-          sound:
-            critical: 1
-            name: default
-            volume: 0.3
-      message: 'CO2 is high! Current level: {{ states(''sensor.alpstuga_air_quality_monitor_carbon_dioxide'')
-        }} ppm'
-    metadata: {}
+        value: ""
+    - stop: No continuous enabled high reading
+  # An unavailable or unproven witness is not evidence of a new high
+  # episode. The observer will trigger this controller once it is valid.
   - condition: template
-    value_template: "{{ episode != '' }}"
-  - action: input_text.set_value
-    target:
-      entity_id: input_text.co2_notified_episode
-    data:
-      value: "{{ episode }}"
-  alias: CO2 Alert
-  conditions:
-  - condition: state
-    entity_id: input_boolean.automations_enabled
-    state: 'on'
-  - condition: numeric_state
-    entity_id: sensor.alpstuga_air_quality_monitor_carbon_dioxide
-    above: 1000
+    value_template: >-
+      {{ is_state(witness_entity, 'on') and witness is string and '|' in witness and
+         as_timestamp(witness.split('|')[0], none) is not none and
+         state_attr(witness_entity, 'master_epoch') == states.input_boolean.automations_enabled.last_changed | string }}
+  - if:
+    - condition: template
+      value_template: "{{ record is not mapping or record.get('witness') != witness }}"
+    then:
+    - variables:
+        # A retained progress marker preserves its independently witnessed
+        # deadline. If the marker is absent, a restored witness may predate
+        # a raw falling edge observed while templates were detached. Use the
+        # latest proven raw/master change rather than sending early.
+        start: >-
+          {% set witnessed = as_timestamp(witness.split('|')[0]) %}
+          {% if trigger.id == 'start' %}{{ as_timestamp(now()) }}
+          {% elif record is not mapping or not record.get('witness') %}
+            {{ [witnessed, as_timestamp(states[sensor].last_changed),
+                as_timestamp(states.input_boolean.automations_enabled.last_changed)] | max }}
+          {% else %}{{ witnessed }}{% endif %}
+        record: "{{ dict(id=states[this.entity_id].context.id, witness=witness, master_epoch=states.input_boolean.automations_enabled.last_changed | string, phase='pending', attempts=0, due=start | float + 20) }}"
+    - action: input_text.set_value
+      target:
+        entity_id: "{{ marker }}"
+      data:
+        value: "{{ record | to_json }}"
+  # An in-flight attempt stopped by reload is ambiguous, not a known service
+  # failure. Never resend it automatically; the local HA alert remains.
   - condition: template
-    value_template: "{{ trigger.platform != 'event' or this.attributes.current == 0 }}"
-  description: ''
+    value_template: "{{ record is mapping and record.get('phase') in ['pending', 'failed'] and record.get('attempts', 3) | int(3) < 3 }}"
+  - repeat:
+      while:
+      - condition: template
+        value_template: >-
+          {{ record.phase in ['pending', 'failed'] and record.attempts | int < 3 and
+             is_state('input_boolean.automations_enabled', 'on') and states(sensor) | float(0) > 40 and
+             (states(marker) | from_json({})) == record }}
+      sequence:
+      - wait_template: >-
+          {{ not (is_state('input_boolean.automations_enabled', 'on') and
+                   states(sensor) | float(0) > 40 and
+                   (states(marker) | from_json({})) == record) }}
+        timeout:
+          seconds: "{{ [0, record.due | float - as_timestamp(now())] | max }}"
+      - condition: template
+        value_template: >-
+          {{ not wait.completed and is_state('input_boolean.automations_enabled', 'on') and
+             states(sensor) | float(0) > 40 and (states(marker) | from_json({})) == record }}
+      - if:
+        - condition: template
+          value_template: "{{ record.attempts | int == 0 }}"
+        then:
+        # Stable ID for this episode, not one card per retry. HA records
+        # the measured condition independently of external push delivery.
+        - action: persistent_notification.create
+          continue_on_error: true
+          data:
+            notification_id: "air_quality_pm25_{{ record.id }}"
+            title: "High PM2.5"
+            message: "PM2.5 is high! Current level: {{ states(sensor) }} µg/m³. A critical mobile push will be attempted; handset delivery is not confirmed."
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and states(sensor) | float(0) > 40 and
+             (states(marker) | from_json({})) == record }}
+      - variables:
+          record: "{{ dict(record, phase='in_flight', attempts=record.attempts | int + 1) }}"
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ marker }}"
+        data:
+          value: "{{ record | to_json }}"
+      # If the progress marker cannot be confirmed, don't issue an untracked
+      # critical push which a reload could send again.
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and states(sensor) | float(0) > 40 and
+             (states(marker) | from_json({})) == record }}
+      - variables:
+          result: surfaced_failure
+      - action: script.air_quality_critical_push
+        continue_on_error: true
+        data:
+          sensor: "{{ sensor }}"
+          limit: 40
+          marker: "{{ marker }}"
+          episode_id: "{{ record.id }}"
+          message: "PM2.5 is high! Current level: {{ states(sensor) }} µg/m³"
+        response_variable: result
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and states(sensor) | float(0) > 40 and
+             (states(marker) | from_json({})) == record }}
+      - variables:
+          phase: >-
+            {{ 'accepted' if result is mapping and result.get('accepted') == true else
+               ('failed' if result == 'surfaced_failure' and record.attempts | int < 3
+                else ('exhausted' if result == 'surfaced_failure' else 'in_flight')) }}
+          record: >-
+            {{ dict(record, phase=phase,
+                 due=as_timestamp(now()) + 30 * (record.attempts | int)) }}
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ marker }}"
+        data:
+          value: "{{ record | to_json }}"
+- alias: CO2 Alert
   id: '1770455525782'
+  description: One alert per continuous enabled high episode, with bounded retries.
   mode: restart
   triggers:
   - trigger: state
+    entity_id: sensor.alpstuga_air_quality_monitor_carbon_dioxide
+    to:
+    id: reading
+  - trigger: state
+    entity_id: input_boolean.automations_enabled
+    to:
+    id: master
+  - trigger: state
     entity_id: binary_sensor.co2_alert_active
-    to: 'on'
+    attribute: episode
+    id: witness
   - trigger: homeassistant
     event: start
+    id: start
   - trigger: event
     event_type: automation_reloaded
+    id: reload
+  conditions:
+  # Raw falling edges stop the current episode promptly. A restored,
+  # independently witnessed rising edge is the only normal new start.
+  - condition: template
+    value_template: >-
+      {% if trigger.id == 'reading' %}
+        {{ (trigger.from_state is not none and trigger.from_state.state | float(0) > 1000)
+           and (trigger.to_state is none or trigger.to_state.state | float(0) <= 1000) }}
+      {% elif trigger.id == 'master' %}
+        {{ (trigger.from_state is not none and trigger.from_state.state == 'on')
+           and (trigger.to_state is none or trigger.to_state.state != 'on') }}
+      {% elif trigger.id == 'witness' %}
+        {% set token = state_attr('binary_sensor.co2_alert_active', 'episode') %}
+        {% set previous = states('input_text.co2_notified_episode') | from_json({}) %}
+        {{ token is string and '|' in token and
+             (previous is not mapping or previous.get('witness') != token) }}
+      {% elif trigger.id == 'reload' %}
+        {{ this.attributes.current == 0 }}
+      {% else %} true {% endif %}
+  actions:
+  - variables:
+      marker: input_text.co2_notified_episode
+      witness_entity: binary_sensor.co2_alert_active
+      sensor: sensor.alpstuga_air_quality_monitor_carbon_dioxide
+      record: "{{ states(marker) | from_json({}) }}"
+      witness: "{{ state_attr(witness_entity, 'episode') or '' }}"
+  - if:
+    - condition: template
+      value_template: >-
+        {{ not (is_state('input_boolean.automations_enabled', 'on') and states(sensor) | float(0) > 1000) or
+           (trigger.id in ['reading', 'master'] and not is_state(witness_entity, 'on')) }}
+    then:
+    - action: input_text.set_value
+      target:
+        entity_id: "{{ marker }}"
+      data:
+        value: ""
+    - stop: No continuous enabled high reading
+  # An unavailable or unproven witness is not evidence of a new high
+  # episode. The observer will trigger this controller once it is valid.
+  - condition: template
+    value_template: >-
+      {{ is_state(witness_entity, 'on') and witness is string and '|' in witness and
+         as_timestamp(witness.split('|')[0], none) is not none and
+         state_attr(witness_entity, 'master_epoch') == states.input_boolean.automations_enabled.last_changed | string }}
+  - if:
+    - condition: template
+      value_template: "{{ record is not mapping or record.get('witness') != witness }}"
+    then:
+    - variables:
+        # A retained progress marker preserves its independently witnessed
+        # deadline. If the marker is absent, a restored witness may predate
+        # a raw falling edge observed while templates were detached. Use the
+        # latest proven raw/master change rather than sending early.
+        start: >-
+          {% set witnessed = as_timestamp(witness.split('|')[0]) %}
+          {% if trigger.id == 'start' %}{{ as_timestamp(now()) }}
+          {% elif record is not mapping or not record.get('witness') %}
+            {{ [witnessed, as_timestamp(states[sensor].last_changed),
+                as_timestamp(states.input_boolean.automations_enabled.last_changed)] | max }}
+          {% else %}{{ witnessed }}{% endif %}
+        record: "{{ dict(id=states[this.entity_id].context.id, witness=witness, master_epoch=states.input_boolean.automations_enabled.last_changed | string, phase='pending', attempts=0, due=start | float + 60) }}"
+    - action: input_text.set_value
+      target:
+        entity_id: "{{ marker }}"
+      data:
+        value: "{{ record | to_json }}"
+  # An in-flight attempt stopped by reload is ambiguous, not a known service
+  # failure. Never resend it automatically; the local HA alert remains.
+  - condition: template
+    value_template: "{{ record is mapping and record.get('phase') in ['pending', 'failed'] and record.get('attempts', 3) | int(3) < 3 }}"
+  - repeat:
+      while:
+      - condition: template
+        value_template: >-
+          {{ record.phase in ['pending', 'failed'] and record.attempts | int < 3 and
+             is_state('input_boolean.automations_enabled', 'on') and states(sensor) | float(0) > 1000 and
+             (states(marker) | from_json({})) == record }}
+      sequence:
+      - wait_template: >-
+          {{ not (is_state('input_boolean.automations_enabled', 'on') and
+                   states(sensor) | float(0) > 1000 and
+                   (states(marker) | from_json({})) == record) }}
+        timeout:
+          seconds: "{{ [0, record.due | float - as_timestamp(now())] | max }}"
+      - condition: template
+        value_template: >-
+          {{ not wait.completed and is_state('input_boolean.automations_enabled', 'on') and
+             states(sensor) | float(0) > 1000 and (states(marker) | from_json({})) == record }}
+      - if:
+        - condition: template
+          value_template: "{{ record.attempts | int == 0 }}"
+        then:
+        # Stable ID for this episode, not one card per retry. HA records
+        # the measured condition independently of external push delivery.
+        - action: persistent_notification.create
+          continue_on_error: true
+          data:
+            notification_id: "air_quality_co2_{{ record.id }}"
+            title: "High CO2"
+            message: "CO2 is high! Current level: {{ states(sensor) }} ppm. A critical mobile push will be attempted; handset delivery is not confirmed."
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and states(sensor) | float(0) > 1000 and
+             (states(marker) | from_json({})) == record }}
+      - variables:
+          record: "{{ dict(record, phase='in_flight', attempts=record.attempts | int + 1) }}"
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ marker }}"
+        data:
+          value: "{{ record | to_json }}"
+      # If the progress marker cannot be confirmed, don't issue an untracked
+      # critical push which a reload could send again.
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and states(sensor) | float(0) > 1000 and
+             (states(marker) | from_json({})) == record }}
+      - variables:
+          result: surfaced_failure
+      - action: script.air_quality_critical_push
+        continue_on_error: true
+        data:
+          sensor: "{{ sensor }}"
+          limit: 1000
+          marker: "{{ marker }}"
+          episode_id: "{{ record.id }}"
+          message: "CO2 is high! Current level: {{ states(sensor) }} ppm"
+        response_variable: result
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and states(sensor) | float(0) > 1000 and
+             (states(marker) | from_json({})) == record }}
+      - variables:
+          phase: >-
+            {{ 'accepted' if result is mapping and result.get('accepted') == true else
+               ('failed' if result == 'surfaced_failure' and record.attempts | int < 3
+                else ('exhausted' if result == 'surfaced_failure' else 'in_flight')) }}
+          record: >-
+            {{ dict(record, phase=phase,
+                 due=as_timestamp(now()) + 30 * (record.attempts | int)) }}
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ marker }}"
+        data:
+          value: "{{ record | to_json }}"
 - actions:
   - choose:
     - conditions:
@@ -564,6 +788,7 @@
       initial_pct: "{{ trigger.event.data.brightness_pct | int }}"
       initial_cct: "{{ trigger.event.data.color_temp_kelvin | int }}"
       requested_at: "{{ trigger.event.time_fired | string }}"
+      session_day: "{{ now().date() | string }}"
       source_owner: "{{ trigger.event.context.id }}"
       lux_sensor: sensor.myggspray_wrlss_mtn_sensor_illuminance
       enabled:
@@ -723,14 +948,17 @@
           is_state('binary_sensor.bedroom_occupancy', 'on') and
           occupancy_epoch == states.binary_sensor.bedroom_occupancy.last_changed | string) }}
         id: invalidated
-      timeout: '12:00:00'
+      # This session may have begun just after midnight. Keep it until today's
+      # exact 16:30 callback, with brief bounded scheduling grace.
+      timeout:
+        seconds: "{{ [0, as_timestamp(today_at('16:30')) - as_timestamp(now()) + 5] | max }}"
       continue_on_timeout: true
     - variables:
         release_reason: "{{ wait.trigger.id if wait.trigger is not none else 'invalid' }}"
   # A nested condition only exits its nested sequence in HA. The release
   # reason must be checked at the outer level before any physical action.
   - condition: template
-    value_template: "{{ release_reason in ['cloud', 'schedule'] }}"
+    value_template: "{{ release_reason in ['cloud', 'schedule'] and now().date() | string == session_day }}"
   - delay:
       milliseconds: 150
   - condition: template
@@ -751,11 +979,11 @@
       scheduled: "{{ release_reason == 'schedule' or now().strftime('%H:%M') >= '16:30' }}"
   - condition: template
     value_template: >-
-      {{ scheduled or (is_number(states(lux_sensor)) and baseline | float(-1) >= 0 and
+      {{ now().date() | string == session_day and (scheduled or (is_number(states(lux_sensor)) and baseline | float(-1) >= 0 and
       now().hour >= 7 and now().strftime('%H:%M') < '16:30' and
       states(lux_sensor) | float < 15 and
       baseline | float - states(lux_sensor) | float >= 3 and
-      states(lux_sensor) | float <= baseline | float * 0.7) }}
+      states(lux_sensor) | float <= baseline | float * 0.7)) }}
   - choose:
     - conditions:
       - condition: template
@@ -850,17 +1078,18 @@
             is_state('binary_sensor.bedroom_occupancy', 'on') and
             occupancy_epoch == states.binary_sensor.bedroom_occupancy.last_changed | string) }}
           id: invalidated
-        timeout: '12:00:00'
+        timeout:
+          seconds: "{{ [0, as_timestamp(today_at('16:30')) - as_timestamp(now()) + 5] | max }}"
         continue_on_timeout: true
       - variables:
           schedule_ready: "{{ wait.trigger is not none and wait.trigger.id == 'schedule' }}"
     - condition: template
-      value_template: "{{ schedule_ready and now().strftime('%H:%M') >= '16:30' }}"
+      value_template: "{{ schedule_ready and now().date() | string == session_day and now().strftime('%H:%M') >= '16:30' }}"
     - delay:
         milliseconds: 150
     - condition: template
       value_template: >-
-        {{ is_state('light.bedroom_lights', 'on') and
+        {{ now().date() | string == session_day and is_state('light.bedroom_lights', 'on') and
         (state_attr('light.bedroom_lights', 'entity_id') or []) | sort == members | sort and
         expand(members) | selectattr('state', 'eq', 'on') | list | count == members | count and
         member_epoch == (expand(members) | sort(attribute='entity_id') | map(attribute='last_updated') | map('string') | list) and
@@ -1497,58 +1726,65 @@
           target:
             entity_id: input_boolean.bedroom_night_light_manual_hold
         - stop: Night-light target state cannot be confirmed
-      # The off edge may have happened while the turn_on service was in flight.
-      # Require the same two-second debounce, including time already spent fading.
-      - variables:
-          motion_off_epoch: >-
-            {{ states.binary_sensor.myggspray_wrlss_mtn_sensor_occupancy.last_changed | string
-               if is_state('binary_sensor.myggspray_wrlss_mtn_sensor_occupancy', 'off') else '' }}
-          motion_off_remaining: >-
-            {{ [0, 2 - (as_timestamp(now()) - as_timestamp(motion_off_epoch, as_timestamp(now())))] | max
-               if motion_off_epoch != '' else 0 }}
-      - if:
-        - condition: template
-          value_template: "{{ motion_off_epoch != '' and motion_off_remaining | float(0) > 0 }}"
-        then:
-        - delay:
-            seconds: "{{ motion_off_remaining }}"
-      - if:
-        - condition: template
-          value_template: >-
-            {{ not (motion_off_epoch != '' and
-               is_state('binary_sensor.myggspray_wrlss_mtn_sensor_occupancy', 'off') and
-               motion_off_epoch == states.binary_sensor.myggspray_wrlss_mtn_sensor_occupancy.last_changed | string) }}
-        then:
-        - continue_on_timeout: true
-          # Preserve the original 50-second cycle budget after the settle wait.
-          timeout: "{{ [1, 50 - (as_timestamp(now()) - (night_cycle_started | float(0)))] | max }}"
-          wait_for_trigger:
-          - entity_id: binary_sensor.myggspray_wrlss_mtn_sensor_occupancy
-            for:
-              seconds: 2
-            to: 'off'
-            trigger: state
-          - trigger: state
-            entity_id:
-            - input_boolean.automations_enabled
-            - input_boolean.sleeping_mode
-            from: 'on'
-          - trigger: state
-            entity_id: input_boolean.focus_mode
-            from: 'off'
-          - trigger: state
-            entity_id: input_boolean.bedroom_night_light_manual_hold
-            from: 'off'
-          - trigger: template
+      # A motion-off edge can arrive even during the fade or intent drain.
+      # Revalidate continuous inactivity after the drain; if motion returned,
+      # wait again only within this cycle's original absolute 50-second budget.
+      - repeat:
+          sequence:
+          - if:
+            - condition: template
+              value_template: >-
+                {{ not is_state('binary_sensor.myggspray_wrlss_mtn_sensor_occupancy', 'off') and
+                   as_timestamp(now()) - (night_cycle_started | float(0)) < 50 }}
+            then:
+            - wait_template: >-
+                {{ is_state('binary_sensor.myggspray_wrlss_mtn_sensor_occupancy', 'off') or
+                   not (is_state('input_boolean.automations_enabled', 'on') and
+                   is_state('input_boolean.sleeping_mode', 'on') and
+                   is_state('input_boolean.focus_mode', 'off') and
+                   is_state('input_boolean.bedroom_night_light_manual_hold', 'off') and
+                   control_epoch == ([states.input_boolean.automations_enabled.last_changed,
+                                      states.input_boolean.sleeping_mode.last_changed,
+                                      states.input_boolean.focus_mode.last_changed] | map('string') | list) and
+                   is_state('light.window_light', 'on') and
+                   ((state_attr('light.window_light', 'brightness') | float(-999)) - 8) | abs <= 2 and
+                   ((state_attr('light.window_light', 'color_temp_kelvin') | float(-999)) - 2200) | abs <= 50 and
+                   state_attr('light.window_light', 'color_mode') in [none, 'color_temp']) }}
+              timeout:
+                seconds: "{{ [0, 50 - (as_timestamp(now()) - (night_cycle_started | float(0)))] | max }}"
+              continue_on_timeout: true
+          - variables:
+              motion_off_remaining: >-
+                {{ [[0, 2 - (as_timestamp(now()) - as_timestamp(states.binary_sensor.myggspray_wrlss_mtn_sensor_occupancy.last_changed))] | max,
+                    [0, 50 - (as_timestamp(now()) - (night_cycle_started | float(0)))] | max] | min
+                   if is_state('binary_sensor.myggspray_wrlss_mtn_sensor_occupancy', 'off') else 0 }}
+          - if:
+            - condition: template
+              value_template: "{{ motion_off_remaining | float(0) > 0 }}"
+            then:
+            - delay:
+                seconds: "{{ motion_off_remaining }}"
+          # Give the observer a short bounded chance to record simultaneous
+          # manual intent before checking the live motion, mode and owner again.
+          - delay:
+              milliseconds: 150
+          until:
+          - condition: template
             value_template: >-
-              {{ not (is_state('light.window_light', 'on') and
+              {{ as_timestamp(now()) - (night_cycle_started | float(0)) >= 50 or
+                 (is_state('binary_sensor.myggspray_wrlss_mtn_sensor_occupancy', 'off') and
+                  as_timestamp(now()) - as_timestamp(states.binary_sensor.myggspray_wrlss_mtn_sensor_occupancy.last_changed) >= 2) or
+                 not (is_state('input_boolean.automations_enabled', 'on') and
+                 is_state('input_boolean.sleeping_mode', 'on') and
+                 is_state('input_boolean.focus_mode', 'off') and
+                 is_state('input_boolean.bedroom_night_light_manual_hold', 'off') and
+                 control_epoch == ([states.input_boolean.automations_enabled.last_changed,
+                                    states.input_boolean.sleeping_mode.last_changed,
+                                    states.input_boolean.focus_mode.last_changed] | map('string') | list) and
+                 is_state('light.window_light', 'on') and
                  ((state_attr('light.window_light', 'brightness') | float(-999)) - 8) | abs <= 2 and
                  ((state_attr('light.window_light', 'color_temp_kelvin') | float(-999)) - 2200) | abs <= 50 and
                  state_attr('light.window_light', 'color_mode') in [none, 'color_temp']) }}
-      # Give the service-event observer a short bounded chance to record a
-      # simultaneously arriving manual intent before the final shutdown checks.
-      - delay:
-          milliseconds: 150
       # A later owner (including the user or a new mode) may now control the light.
       # Never let an obsolete night-light run issue a shutdown after control changed.
       - condition: template
@@ -1676,6 +1912,11 @@
     event_data:
       domain: light
     id: light_service
+  # HA HomeKit Bridge emits explicit intent with a fresh userless Context,
+  # including when the night-light run is idle or the master switch is paused.
+  - trigger: event
+    event_type: homekit_state_change
+    id: homekit_intent
   conditions:
   - condition: template
     value_template: >-
@@ -1683,6 +1924,9 @@
         {{ true }}
       {% elif not is_state('input_boolean.sleeping_mode', 'on') %}
         {{ false }}
+      {% elif trigger.id == 'homekit_intent' %}
+        {{ trigger.event.data.get('entity_id') in ['light.window_light', 'light.bedroom_lights'] and
+           trigger.event.data.get('service') in ['turn_on', 'turn_off', 'toggle'] }}
       {% elif trigger.id == 'light_changed' and trigger.to_state is not none %}
         {% set own = states.automation.bedroom_late_night_dim_light_mode.context.id %}
         {% set active = state_attr('automation.bedroom_late_night_dim_light_mode', 'current') | int(0) > 0 %}
@@ -1845,12 +2089,28 @@
       - action: input_boolean.turn_off
         target:
           entity_id: input_boolean.bedroom_auto_on_enabled
+      - variables:
+          # Sleep has precedence over a rejected Focus request. Current Focus
+          # must be OFF, but its rejected ON->OFF attempt isn't a new owner.
+          sleep_controls:
+          - input_boolean.automations_enabled
+          - input_boolean.sleeping_mode
+          - input_boolean.bedroom_sleep_override_active
+          - input_boolean.bedroom_auto_on_enabled
+          sleep_epoch: "{{ expand(sleep_controls) | map(attribute='last_changed') | map('string') | list }}"
+      # The flashes are optional. An operational group error aborts the
+      # entire repeat, but must not skip the single final Sleep shutdown.
       - repeat:
           count: 3
           sequence:
-          - condition: state
-            entity_id: input_boolean.automations_enabled
-            state: 'on'
+          - condition: template
+            value_template: >-
+              {{ is_state('input_boolean.automations_enabled', 'on') and
+                 is_state('input_boolean.sleeping_mode', 'on') and
+                 is_state('input_boolean.focus_mode', 'off') and
+                 is_state('input_boolean.bedroom_sleep_override_active', 'on') and
+                 is_state('input_boolean.bedroom_auto_on_enabled', 'off') and
+                 sleep_epoch == (expand(sleep_controls) | map(attribute='last_changed') | map('string') | list) }}
           - action: light.turn_on
             data:
               brightness_pct: 1
@@ -1859,9 +2119,14 @@
             target:
               entity_id: light.bedroom_lights
           - delay: 00:00:01
-          - condition: state
-            entity_id: input_boolean.automations_enabled
-            state: 'on'
+          - condition: template
+            value_template: >-
+              {{ is_state('input_boolean.automations_enabled', 'on') and
+                 is_state('input_boolean.sleeping_mode', 'on') and
+                 is_state('input_boolean.focus_mode', 'off') and
+                 is_state('input_boolean.bedroom_sleep_override_active', 'on') and
+                 is_state('input_boolean.bedroom_auto_on_enabled', 'off') and
+                 sleep_epoch == (expand(sleep_controls) | map(attribute='last_changed') | map('string') | list) }}
           - action: light.turn_on
             data:
               brightness_pct: 15
@@ -1870,9 +2135,19 @@
             target:
               entity_id: light.bedroom_lights
           - delay: 00:00:01
-      - condition: state
-        entity_id: input_boolean.automations_enabled
-        state: 'on'
+        continue_on_error: true
+      # A direct HA/HomeKit light command can supersede this run while a
+      # Matter call is in flight. Allow its queued restart before final OFF.
+      - delay:
+          milliseconds: 150
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.automations_enabled', 'on') and
+             is_state('input_boolean.sleeping_mode', 'on') and
+             is_state('input_boolean.focus_mode', 'off') and
+             is_state('input_boolean.bedroom_sleep_override_active', 'on') and
+             is_state('input_boolean.bedroom_auto_on_enabled', 'off') and
+             sleep_epoch == (expand(sleep_controls) | map(attribute='last_changed') | map('string') | list) }}
       - action: light.turn_off
         data:
           transition: 10
@@ -1887,6 +2162,8 @@
       - condition: state
         entity_id: input_boolean.focus_mode
         state: 'off'
+      - condition: template
+        value_template: "{{ states('input_boolean.bedroom_focus_override_active') in ['on', 'off'] }}"
       sequence:
       - delay: '00:00:00.500'
       - repeat:
@@ -1920,10 +2197,20 @@
           entity_id: light.bedroom_lights
       - variables:
           saved: "{{ states('input_boolean.bedroom_auto_on_restore_state') }}"
+          exit_controls:
+          - input_boolean.automations_enabled
+          - input_boolean.sleeping_mode
+          - input_boolean.focus_mode
+          - input_boolean.bedroom_sleep_override_active
+          - input_boolean.bedroom_focus_override_active
+          - input_boolean.bedroom_auto_on_restore_state
+          exit_epoch: "{{ expand(exit_controls) | map(attribute='last_changed') | map('string') | list }}"
       - condition: template
         value_template: >-
           {{ saved in ['on', 'off'] and
              states('input_boolean.bedroom_auto_on_enabled') in ['on', 'off'] and
+             is_state('input_boolean.bedroom_sleep_override_active', 'on') and
+             states('input_boolean.bedroom_focus_override_active') in ['on', 'off'] and
              is_state('input_boolean.automations_enabled', 'on') and
              is_state('input_boolean.sleeping_mode', 'off') and
              is_state('input_boolean.focus_mode', 'off') }}
@@ -1933,8 +2220,12 @@
       - condition: template
         value_template: >-
           {{ is_state('input_boolean.bedroom_auto_on_enabled', saved) and
+             is_state('input_boolean.automations_enabled', 'on') and
+             is_state('input_boolean.bedroom_sleep_override_active', 'on') and
+             states('input_boolean.bedroom_focus_override_active') in ['on', 'off'] and
              is_state('input_boolean.sleeping_mode', 'off') and
-             is_state('input_boolean.focus_mode', 'off') }}
+             is_state('input_boolean.focus_mode', 'off') and
+             exit_epoch == (expand(exit_controls) | map(attribute='last_changed') | map('string') | list) }}
       - action: input_boolean.turn_off
         target:
           entity_id: input_boolean.bedroom_sleep_override_active
@@ -1994,6 +2285,58 @@
   - condition: template
     value_template: >-
       {{ trigger.id != 'focus_takeover' or is_state('input_boolean.sleeping_mode', 'off') }}
+  # A later explicit user/Bridge light command supersedes an active Sleep
+  # entry animation, not the logical mode ownership or a normal wake.
+  - condition: template
+    value_template: >-
+      {% if trigger.id not in ['sleep_manual_service', 'sleep_homekit_intent'] %}
+        {{ true }}
+      {% elif not (this.attributes.current | int(0) > 0 and
+              is_state('input_boolean.sleeping_mode', 'on') and
+              is_state('input_boolean.focus_mode', 'off') and
+              is_state('input_boolean.bedroom_sleep_override_active', 'on') and
+              is_state('input_boolean.bedroom_auto_on_enabled', 'off')) %}
+        {{ false }}
+      {% else %}
+        {% set evt = trigger.event %}
+        {% set affected = ((state_attr('light.bedroom_lights', 'entity_id') or []) | list +
+          ['light.bedroom_lights', 'light.window_light', 'light.desk_light', 'light.bed_light', 'light.tv_light']) | unique | list %}
+        {% if evt.time_fired < states.input_boolean.sleeping_mode.last_changed or
+              evt.context.id == this.context.id or evt.data.get('service') not in ['turn_on', 'turn_off', 'toggle'] %}
+          {{ false }}
+        {% elif trigger.id == 'sleep_homekit_intent' %}
+          {{ evt.data.get('entity_id') in affected }}
+        {% elif evt.context.user_id is none or evt.context.parent_id is not none %}
+          {{ false }}
+        {% else %}
+          {% set data = evt.data.service_data %}
+          {% set ids = data.get('entity_id') or [] %}
+          {% set ids = [ids] if ids is string else ids %}
+          {% set devices = data.get('device_id') or [] %}
+          {% set devices = [devices] if devices is string else devices %}
+          {% set areas = data.get('area_id') or [] %}
+          {% set areas = [areas] if areas is string else areas %}
+          {% set floors = data.get('floor_id') or [] %}
+          {% set floors = [floors] if floors is string else floors %}
+          {% set tags = data.get('label_id') or [] %}
+          {% set tags = [tags] if tags is string else tags %}
+          {% set expanded = expand(ids) | map(attribute='entity_id') | list %}
+          {% set hit = namespace(value='all' in ids) %}
+          {% for entity in affected %}
+            {% set dev = device_id(entity) %}
+            {% set area = area_id(entity) %}
+            {% set floor = floor_id(entity) %}
+            {% set effective_tags = (labels(entity) | list) + (labels(dev) | list if dev else [])
+               + (labels(area) | list if area else []) %}
+            {% if entity in ids or entity in expanded or (dev and dev in devices) or
+                  (area and area in areas) or (floor and floor in floors) or
+                  (effective_tags | select('in', tags) | list | count > 0) %}
+              {% set hit.value = true %}
+            {% endif %}
+          {% endfor %}
+          {{ hit.value }}
+        {% endif %}
+      {% endif %}
   description: Fixes the issue where the lights could stay on after sleep mode ends.
   id: '1773033168449'
   mode: restart
@@ -2017,6 +2360,14 @@
     from: 'off'
     to: 'on'
     id: cancel_stale_animation
+  - trigger: event
+    event_type: call_service
+    event_data:
+      domain: light
+    id: sleep_manual_service
+  - trigger: event
+    event_type: homekit_state_change
+    id: sleep_homekit_intent
 - actions:
   - choose:
     - conditions:
@@ -2111,6 +2462,8 @@
         - condition: state
           entity_id: input_boolean.bedroom_focus_override_active
           state: 'on'
+        - condition: template
+          value_template: "{{ states('input_boolean.bedroom_sleep_override_active') in ['on', 'off'] }}"
         then:
         - action: light.turn_off
           target:
@@ -2118,7 +2471,19 @@
         - condition: template
           value_template: >-
             {{ states('input_boolean.sleeping_mode') in ['on', 'off'] and
+               states('input_boolean.bedroom_sleep_override_active') in ['on', 'off'] and
+               is_state('input_boolean.bedroom_focus_override_active', 'on') and
+               is_state('input_boolean.focus_mode', 'off') and
                is_state('input_boolean.automations_enabled', 'on') }}
+        - variables:
+            exit_controls:
+            - input_boolean.automations_enabled
+            - input_boolean.sleeping_mode
+            - input_boolean.focus_mode
+            - input_boolean.bedroom_focus_override_active
+            - input_boolean.bedroom_auto_on_restore_state
+            exit_epoch: "{{ expand(exit_controls) | map(attribute='last_changed') | map('string') | list }}"
+            sleep_lock_epoch: "{{ states.input_boolean.bedroom_sleep_override_active.last_changed | string }}"
         - if:
           - condition: state
             entity_id: input_boolean.sleeping_mode
@@ -2130,6 +2495,8 @@
             value_template: >-
               {{ saved in ['on', 'off'] and
                  states('input_boolean.bedroom_auto_on_enabled') in ['on', 'off'] and
+                 is_state('input_boolean.bedroom_focus_override_active', 'on') and
+                 states('input_boolean.bedroom_sleep_override_active') in ['on', 'off'] and
                  is_state('input_boolean.automations_enabled', 'on') and
                  is_state('input_boolean.sleeping_mode', 'off') and
                  is_state('input_boolean.focus_mode', 'off') }}
@@ -2139,8 +2506,13 @@
           - condition: template
             value_template: >-
               {{ is_state('input_boolean.bedroom_auto_on_enabled', saved) and
+                 is_state('input_boolean.automations_enabled', 'on') and
+                 is_state('input_boolean.bedroom_focus_override_active', 'on') and
+                 states('input_boolean.bedroom_sleep_override_active') in ['on', 'off'] and
                  is_state('input_boolean.sleeping_mode', 'off') and
-                 is_state('input_boolean.focus_mode', 'off') }}
+                 is_state('input_boolean.focus_mode', 'off') and
+                 exit_epoch == (expand(exit_controls) | map(attribute='last_changed') | map('string') | list) and
+                 sleep_lock_epoch == states.input_boolean.bedroom_sleep_override_active.last_changed | string }}
           - action: input_boolean.turn_off
             target:
               entity_id: input_boolean.bedroom_focus_override_active
@@ -2148,9 +2520,14 @@
           - action: input_boolean.turn_on
             target:
               entity_id: input_boolean.bedroom_sleep_override_active
-          - condition: state
-            entity_id: input_boolean.bedroom_sleep_override_active
-            state: 'on'
+          - condition: template
+            value_template: >-
+              {{ is_state('input_boolean.bedroom_sleep_override_active', 'on') and
+                 is_state('input_boolean.bedroom_focus_override_active', 'on') and
+                 is_state('input_boolean.automations_enabled', 'on') and
+                 is_state('input_boolean.sleeping_mode', 'on') and
+                 is_state('input_boolean.focus_mode', 'off') and
+                 exit_epoch == (expand(exit_controls) | map(attribute='last_changed') | map('string') | list) }}
           - action: input_boolean.turn_off
             target:
               entity_id: input_boolean.bedroom_focus_override_active
@@ -2215,16 +2592,28 @@
     to:
     - 'on'
     - 'off'
+  - trigger: state
+    entity_id:
+    - input_boolean.bedroom_sleep_override_active
+    - input_boolean.bedroom_focus_override_active
+    id: lock_retry
+    to:
+    - 'on'
+    - 'off'
   conditions:
   - condition: state
     entity_id: input_boolean.automations_enabled
     state: 'on'
   - condition: template
     value_template: >-
+      {{ trigger.id != 'lock_retry' or trigger.from_state is none or
+         trigger.from_state.state in ['unknown', 'unavailable'] }}
+  - condition: template
+    value_template: >-
       {% set sleep = states('input_boolean.sleeping_mode') %}
       {% set focus = states('input_boolean.focus_mode') %}
       {{ (sleep == 'off' and focus == 'off') or
-         (trigger.id in ['loaded', 'retry'] and
+         (trigger.id in ['loaded', 'retry', 'lock_retry'] and
           ((sleep == 'on' and focus == 'off' and is_state('input_boolean.bedroom_sleep_override_active', 'on')) or
            (focus == 'on' and sleep == 'off' and is_state('input_boolean.bedroom_focus_override_active', 'on')))) }}
   - condition: state
@@ -2237,9 +2626,34 @@
     value_template: >-
       {{ states('input_boolean.bedroom_auto_on_restore_state') in ['on', 'off'] and
          states('input_boolean.bedroom_auto_on_enabled') in ['on', 'off'] and
+         states('input_boolean.bedroom_sleep_override_active') in ['on', 'off'] and
+         states('input_boolean.bedroom_focus_override_active') in ['on', 'off'] and
          state_attr('automation.state_sync_sleep_mode_lighting', 'current') == 0 and
          state_attr('automation.bedroom_focus_mode_sync', 'current') == 0 }}
   actions:
+  - variables:
+      locks:
+      - input_boolean.bedroom_sleep_override_active
+      - input_boolean.bedroom_focus_override_active
+      owners: "{{ expand(locks) | selectattr('state', 'eq', 'on') | map(attribute='entity_id') | list }}"
+      lock_epoch: "{{ expand(locks) | map(attribute='last_changed') | map('string') | list }}"
+      controls:
+      - input_boolean.automations_enabled
+      - input_boolean.sleeping_mode
+      - input_boolean.focus_mode
+      - input_boolean.bedroom_auto_on_restore_state
+      control_epoch: "{{ expand(controls) | map(attribute='last_changed') | map('string') | list }}"
+  - condition: template
+    value_template: >-
+      {{ is_state('input_boolean.automations_enabled', 'on') and
+         states('input_boolean.bedroom_auto_on_restore_state') in ['on', 'off'] and
+         states('input_boolean.bedroom_auto_on_enabled') in ['on', 'off'] and
+         expand(locks) | selectattr('state', 'in', ['on', 'off']) | list | count == locks | count and
+         owners | count > 0 and
+         lock_epoch == (expand(locks) | map(attribute='last_changed') | map('string') | list) and
+         control_epoch == (expand(controls) | map(attribute='last_changed') | map('string') | list) and
+         state_attr('automation.state_sync_sleep_mode_lighting', 'current') == 0 and
+         state_attr('automation.bedroom_focus_mode_sync', 'current') == 0 }}
   - if:
     - condition: state
       entity_id:
@@ -2248,6 +2662,12 @@
       match: any
       state: 'on'
     then:
+    - condition: template
+      value_template: >-
+        {{ (is_state('input_boolean.sleeping_mode', 'on') and is_state('input_boolean.focus_mode', 'off') and
+             'input_boolean.bedroom_sleep_override_active' in owners) or
+           (is_state('input_boolean.focus_mode', 'on') and is_state('input_boolean.sleeping_mode', 'off') and
+             'input_boolean.bedroom_focus_override_active' in owners) }}
     - action: input_boolean.turn_off
       target:
         entity_id: input_boolean.bedroom_auto_on_enabled
@@ -2269,9 +2689,13 @@
       {{ is_state('input_boolean.bedroom_auto_on_enabled', saved) and
          is_state('input_boolean.automations_enabled', 'on') and
          is_state('input_boolean.sleeping_mode', 'off') and
-         is_state('input_boolean.focus_mode', 'off') }}
+         is_state('input_boolean.focus_mode', 'off') and
+         expand(locks) | selectattr('state', 'in', ['on', 'off']) | list | count == locks | count and
+         owners == (expand(locks) | selectattr('state', 'eq', 'on') | map(attribute='entity_id') | list) and
+         lock_epoch == (expand(locks) | map(attribute='last_changed') | map('string') | list) and
+         control_epoch == (expand(controls) | map(attribute='last_changed') | map('string') | list) and
+         state_attr('automation.state_sync_sleep_mode_lighting', 'current') == 0 and
+         state_attr('automation.bedroom_focus_mode_sync', 'current') == 0 }}
   - action: input_boolean.turn_off
     target:
-      entity_id:
-      - input_boolean.bedroom_sleep_override_active
-      - input_boolean.bedroom_focus_override_active
+      entity_id: "{{ owners }}"

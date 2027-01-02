@@ -451,3 +451,47 @@ async def test_source_guard_aborts_after_request_and_stale_state_cannot_rearm(
     await tick(hass, freezer, 181)
     await tick(hass, freezer, 0.2)
     assert not [c for c in calls if c[0] == "turn_on" and c[2].get("brightness_pct") == 100]
+
+
+@pytest.mark.freeze_time("2026-05-05 03:30:00-07:00")
+async def test_early_morning_session_owns_same_day_1630(
+    hass, automations_yaml, input_boolean_service_calls, freezer,
+):
+    """A healthy overnight session must not lose the same day's schedule at 12h."""
+    calls = await setup_room(hass, automations_yaml, input_boolean_service_calls)
+    hass.states.async_set(MOTION, "on")
+    await drain()
+    assert len(calls) == 1 and calls[0][2]["brightness_pct"] == 5
+    await settled_lux(hass, freezer)
+    hass.states.async_set(MOTION, "off")
+    await drain()
+    # Previously the controller expired at 15:30:32.1 despite healthy ownership.
+    await tick(hass, freezer, 12 * 3600 + 1)
+    assert hass.states.get(SESSION).attributes["current"] == 1
+    assert len(calls) == 1
+    deadline = dt_util.now().replace(hour=16, minute=30, second=0, microsecond=0)
+    await tick(hass, freezer, (deadline - dt_util.now()).total_seconds() + 0.1)
+    await tick(hass, freezer, 0.2)
+    assert len(calls) == 2
+    assert sorted(calls[-1][1]) == sorted(MEMBERS)
+    assert calls[-1][2]["brightness_pct"] == 100
+    assert calls[-1][2]["color_temp_kelvin"] == 3700
+
+
+@pytest.mark.freeze_time("2026-05-05 03:30:00-07:00")
+async def test_missed_schedule_must_not_boost_on_later_calendar_day(
+    hass, automations_yaml, input_boolean_service_calls, freezer,
+):
+    calls = await setup_room(hass, automations_yaml, input_boolean_service_calls)
+    hass.states.async_set(MOTION, "on")
+    await drain()
+    await settled_lux(hass, freezer)
+    hass.states.async_set(MOTION, "off")
+    await drain()
+    assert len(calls) == 1 and hass.states.get(SESSION).attributes["current"] == 1
+    # Model a clock jump or system suspension beyond the original calendar day.
+    tomorrow = dt_util.now().replace(hour=8, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    await tick(hass, freezer, (tomorrow - dt_util.now()).total_seconds())
+    await tick(hass, freezer, 0.2)
+    assert len(calls) == 1
+    assert hass.states.get(SESSION).attributes["current"] == 0
