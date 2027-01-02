@@ -41,7 +41,9 @@ The bedroom logic uses a two-layer occupancy model:
 
 2. `Bedroom Occupancy`
    - retained room-level occupancy state
-   - becomes `on` when there is fresh activity, active TV, `grillplats_plug` on, or an active hold timer while the door is closed
+   - becomes `on` when there is fresh activity, the TV power entity is on, `grillplats_plug` is on, or the occupancy hold timer is active, regardless of door state
+   - the 90-minute hold timer restores its remaining time after Home Assistant restarts; it does not start a new 90-minute countdown
+   - if the timer expired while Home Assistant was offline, do not assume a new vacancy event: the safe auto-off rule still requires a witnessed occupancy transition and one uninterrupted minute of known inactivity
 
 This split helps avoid false light-off behavior while still allowing fast light-on behavior.
 
@@ -60,93 +62,42 @@ This split helps avoid false light-off behavior while still allowing fast light-
 
 ## Private Repo YAML Workflow
 
-This repo now also has a helper flow for a paired private YAML repo:
+The private repo (by default `.local/real/`, or the separate Git clone selected by `HA_PRIVATE_YAML_REPO`) is the source of truth for the real YAML. The public repo contains the sanitized mirror used for review and tests.
 
-- The private repo is expected at `.local/real/` by default.
-- You can override that location with `HA_PRIVATE_YAML_REPO=/path/to/private-repo`.
-- The private repo is expected to track the real root `configuration.yaml` and `automations.yaml`.
-- `scripts/yaml_flow.py` expects that path to be a separate Git repo, not just a normal folder inside this public repo.
+For a YAML change:
 
-Use the workflow helper like this:
+1. Create a public feature branch and run `uv run python scripts/yaml_flow.py start` to select the matching private feature branch.
+2. Back up the private real YAML, edit it, and commit the private changes.
+3. Run `uv run python scripts/yaml_flow.py refresh` to regenerate the public mirror. Review the public diff and run local parity and the full pytest suite:
 
-```bash
-uv run python scripts/yaml_flow.py start
-uv run python scripts/yaml_flow.py refresh
-uv run python scripts/yaml_flow.py push-private-branch
-git push -u origin <branch-name>
-```
+   ```bash
+   uv run python scripts/check_yaml_parity.py --public-repo . --private-repo "${HA_PRIVATE_YAML_REPO:-.local/real}"
+   uv run pytest
+   ```
 
-Typical mirrored YAML PR flow:
+4. Commit the public changes. With both matching feature branches clean and the repository origins reviewed, prepare the exact private promotion binding:
 
-1. Create a public feature branch.
-2. Run `uv run python scripts/yaml_flow.py start`.
-3. Edit the real YAML in `.local/real/`.
-4. Commit the private repo changes.
-5. Run `uv run python scripts/yaml_flow.py refresh`.
-6. Commit the public sanitized YAML changes.
-7. Run `uv run python scripts/yaml_flow.py push-private-branch`.
-8. Push the public branch and open the public PR manually using `.github/pull_request_template.md`.
-9. Merge the public PR.
-10. `.github/workflows/private-sync-after-merge.yml` creates or reuses and merges the matching private PR automatically.
+   ```bash
+   uv run python scripts/yaml_flow.py push-private-branch --bind-for-auto-sync \
+     --public-url "$HA_PUBLIC_REPO_URL" --private-url "$HA_PRIVATE_REPO_URL"
+   ```
 
-- `start`
-  - reads the current public branch name
-  - switches or creates the matching private branch
-  - creates a new private branch from private `origin/main` if needed
-  - does not rewrite public YAML
-  - use `refresh` explicitly when you want to update the tracked public-safe YAML
+   Set these shell variables to the canonical GitHub repository URLs that you have reviewed. An existing owner-reviewed SSH alias requires the corresponding explicit `--public-origin` or `--private-origin` argument. The command verifies exact base/head commits and YAML parity and publishes the private feature branch and exact owner-created binding tag. Running `push-private-branch` without `--bind-for-auto-sync` is the legacy branch-only path and does **not** prepare automatic sync.
 
-- `refresh`
-  - reads the current private working tree, including uncommitted YAML edits
-  - rewrites the tracked public-safe YAML in this repo
-  - refuses to run if tracked public `configuration.yaml` or `automations.yaml` already have local edits
+5. Push the exact reviewed public branch, open its PR, and merge YAML changes using a merge commit (not squash or rebase). Code-only changes need no private YAML promotion.
+6. The private repository's **Verify and Sync Private YAML** action discovers and verifies the bound public merge before fast-forwarding private `main`. With scheduling enabled, it checks hourly at minute `:17`; to sync sooner, manually select **Run workflow** in the private repo on `main`, with no inputs. GitHub may delay scheduled runs. Review any failed run instead of assuming the private repo was updated.
 
-- `push-private-branch`
-  - only runs from a feature branch, never `main`
-  - requires the public and private repos to already be on the same current branch
-  - ignores untracked scratch files, but refuses to run if either repo has tracked edits
-  - refreshes `origin/main` in both repos before it compares branch state
-  - if the private branch has commits ahead of private `main`, it pushes the matching private branch for YAML parity
-  - if the private branch has no diff, it exits cleanly with “no private sync needed”
-  - does not create a public PR; push the public branch and open the public PR manually using the repo template
+`start` switches or creates the matching private branch without editing the public YAML. `refresh` regenerates the public YAML from the current private working tree and refuses to overwrite tracked local public YAML edits. The owner binding flow requires both matching feature branches to be clean and refuses to overwrite a different existing promotion binding.
 
-This keeps the private repo as the source of truth for real YAML while the public repo stays safe for tests and review.
+The trusted private workflow uses the owner-pinned public verifier revision, an exact verified starting pair and the private repo's scoped GitHub token. It is installed separately in the private repo from `scripts/private_sync_workflow_template.yml`. The template documents the required owner-reviewed **private** repository variables, including `HA_SYNC_SCHEDULE_ENABLED`. Do not configure a GitHub App, PAT, or private access secrets in the public repo for this flow.
 
-## YAML Parity CI
+Synchronization updates the Git repository only; it does not deploy or reload the live Home Assistant VM. Verify and activate production changes separately.
 
-The repo also includes a parity workflow at `.github/workflows/yaml-parity.yml`.
+## Public CI And YAML Parity
 
-- It only runs for trusted same-repo pull requests.
-- It always appears on public PRs, but only blocks PRs that change `configuration.yaml` or `automations.yaml`.
-- For mirrored YAML changes, it checks that the matching private branch exists.
-- It sanitizes the private repo YAML and compares it against the tracked public YAML.
-- The comparison canonicalizes random mask values first, so CI stays stable without making public masks stable across history.
-- After a mirrored YAML PR merges, `.github/workflows/private-sync-after-merge.yml` creates or reuses the matching private PR and merges it automatically.
+`.github/workflows/yaml-parity.yml` is named **Public YAML Checks**. It checks the public mirror file integrity and known sensitive-identifier patterns on PRs using read-only public repository access. It neither accesses the private repository nor proves YAML parity or runtime behavior. A green public check alone does not confirm private sync or a safe Home Assistant deployment.
 
-Repository configuration needed for that workflow:
-
-- repository variables
-  - `PRIVATE_YAML_REPO_OWNER`
-  - `PRIVATE_YAML_REPO_NAME`
-- repository secrets
-  - `PRIVATE_YAML_APP_ID`
-  - `PRIVATE_YAML_APP_PRIVATE_KEY`
-
-If parity fails because the public mirror is stale, run:
-
-```bash
-uv run python scripts/yaml_flow.py refresh
-```
-
-Then commit the updated public YAML and push again.
-
-If parity fails because the matching private branch was not pushed yet, run:
-
-```bash
-uv run python scripts/yaml_flow.py push-private-branch
-```
-
-Then push the branch again or rerun the PR checks.
+Use the local parity command above before merging YAML changes; it sanitizes the private pair and canonicalizes randomized mask values before comparison. If the mirror is stale, regenerate it with `yaml_flow.py refresh`, review, retest and commit the public pair. Prepare a new exact binding for the final reviewed commit before merging. The separate trusted private action verifies the exact bound merge and pair before synchronization.
 
 ## Test Setup
 
@@ -167,6 +118,5 @@ The tests are closer to mocked integration tests than tiny unit tests:
 
 ```bash
 uv sync --group dev
-uv run python scripts/sanitize_yaml.py
 uv run pytest
 ```

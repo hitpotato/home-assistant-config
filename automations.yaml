@@ -1132,9 +1132,16 @@
              control_epoch == ([states.input_boolean.automations_enabled.last_changed,
                                 states.input_boolean.sleeping_mode.last_changed,
                                 states.input_boolean.focus_mode.last_changed] | map('string') | list) }}
+      # Every new cycle must meet the same room-dark eligibility as the
+      # initial trigger. Let the already-owned Window finish normal shutdown.
       - condition: state
-        entity_id: light.window_light
+        entity_id:
+        - light.window_light
+        - light.bedroom_lights
         state: 'off'
+      - condition: template
+        value_template: >-
+          {{ expand('light.bedroom_lights') | selectattr('state', 'eq', 'on') | list | count == 0 }}
       - condition: state
         entity_id: binary_sensor.myggspray_wrlss_mtn_sensor_occupancy
         state: 'on'
